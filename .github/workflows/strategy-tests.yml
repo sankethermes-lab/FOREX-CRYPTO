@@ -8,8 +8,8 @@ on:
       suite:
         description: "Which test to run"
         type: choice
-        default: candles
-        options: [candles, early-lab, speed, all, lab, session, early]
+        default: sneaky
+        options: [sneaky, candles, early-lab, speed, all, lab, session, early]
       replay_args:
         description: "Extra options for the replay step, e.g. CHFJPY --show --date 2026-10-05 --days 2"
         type: string
@@ -53,3 +53,15 @@ jobs:
         run: |
           pip install TA-Lib
           python -m tracker candle-test
+      - name: Restore Dukascopy 1-minute cache
+        if: inputs.suite == 'sneaky'
+        uses: actions/cache@v4
+        with:
+          path: state/duka
+          key: duka-${{ github.run_id }}
+          restore-keys: duka-
+      - name: The Sneaky Pivot (previous-day high/low sweep at the open)
+        if: inputs.suite == 'sneaky'
+        env:
+          SNEAKY_ARGS: ${{ inputs.replay_args }}
+        run: python -m tracker sneaky-pivot $SNEAKY_ARGS

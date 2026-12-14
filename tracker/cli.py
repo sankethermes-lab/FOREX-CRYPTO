@@ -245,6 +245,13 @@ def cmd_candle_test(cfg, args):
     candle_main(cfg)
 
 
+def cmd_sneaky_pivot(cfg, args):
+    """Backtest "The Sneaky Pivot" (previous-day high/low sweep at the open) on Dukascopy 1-minute data."""
+    from .sneaky_pivot import main as sneaky_main
+
+    sneaky_main(args.symbols or None, args.start, args.end, args.cache, args.dump)
+
+
 def cmd_mt5_report(cfg, args):
     """Win rate, profit factor, drawdown and 'is it luck?' for the MT5 account's closed trades."""
     from datetime import datetime, timedelta, timezone
@@ -417,6 +424,12 @@ def main(argv=None):
     sp.add_argument("--crypto-days", type=int, default=60)
     sub.add_parser("mt5-check", help="pre-flight check of MT5 auto-trading (never places an order)")
     sub.add_parser("candle-test", help="test every candlestick pattern from the books and rank them")
+    sp2 = sub.add_parser("sneaky-pivot", help="backtest The Sneaky Pivot (previous-day high/low sweep at the open)")
+    sp2.add_argument("symbols", nargs="*", help="e.g. US500 NAS100 EURUSD (default: all)")
+    sp2.add_argument("--start", default="2023-12-01")
+    sp2.add_argument("--end")
+    sp2.add_argument("--cache", default="state/duka")
+    sp2.add_argument("--dump", action="store_true", help="also print every trade as CSV")
     mr = sub.add_parser("mt5-report", help="stats for the MT5 account's closed trades: is it working or luck?")
     mr.add_argument("--days", type=int, default=30)
     mr.add_argument("--symbol", help="only this pair")
@@ -442,7 +455,7 @@ def main(argv=None):
     cfg = load_config(args.config)
     {"alerts": cmd_alerts, "research": cmd_research, "replay": cmd_replay, "telegram-chat-id": cmd_telegram_chat_id,
      "telegram-test": cmd_telegram_test, "scan": cmd_scan, "watch": cmd_watch, "status": cmd_status, "backtest": cmd_backtest,
-     "backtest-all": cmd_backtest_all, "session-test": cmd_session_test, "lab": cmd_lab, "early-lab": cmd_early_lab, "speed-test": cmd_speed_test, "candle-test": cmd_candle_test,
+     "backtest-all": cmd_backtest_all, "session-test": cmd_session_test, "lab": cmd_lab, "early-lab": cmd_early_lab, "speed-test": cmd_speed_test, "candle-test": cmd_candle_test, "sneaky-pivot": cmd_sneaky_pivot,
      "mt5-report": cmd_mt5_report, "mt5-check": cmd_mt5_check}[args.cmd](cfg, args)
 
 
