@@ -127,7 +127,9 @@ def probe(symbol: str = "EURUSD", day: str = "2025-06-03") -> None:
             try:
                 r = requests.get(url, timeout=30, headers={"User-Agent": ua} if ua else {})
                 print(f"{url} UA={ua}: HTTP {r.status_code}, {len(r.content)} bytes, {time.time() - t0:.1f}s, "
-                      f"type={r.headers.get('content-type')} first={r.content[:40]!r}", flush=True)
+                      f"type={r.headers.get('content-type')} body={r.content[:400]!r} "
+                      f"retry-after={r.headers.get('retry-after')}", flush=True)
+                time.sleep(5)
             except Exception as e:
                 print(f"{url} UA={ua}: {type(e).__name__}: {e} after {time.time() - t0:.1f}s", flush=True)
 
