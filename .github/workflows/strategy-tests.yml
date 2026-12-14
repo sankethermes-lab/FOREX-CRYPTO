@@ -21,7 +21,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -55,13 +55,20 @@ jobs:
           python -m tracker candle-test
       - name: Restore Dukascopy 1-minute cache
         if: inputs.suite == 'sneaky'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: state/duka-v2
           key: duka-v2-${{ github.run_id }}
           restore-keys: duka-v2-
       - name: The Sneaky Pivot (previous-day high/low sweep at the open)
         if: inputs.suite == 'sneaky'
+        timeout-minutes: 150
         env:
           SNEAKY_ARGS: ${{ inputs.replay_args }}
         run: python -m tracker sneaky-pivot $SNEAKY_ARGS
+      - name: Save Dukascopy 1-minute cache (even if the test failed or timed out)
+        if: always() && inputs.suite == 'sneaky'
+        uses: actions/cache/save@v4
+        with:
+          path: state/duka-v2
+          key: duka-v2-${{ github.run_id }}
