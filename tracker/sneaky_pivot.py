@@ -170,7 +170,7 @@ def load_histdata(symbol: str, start: str, end: str, cache: str | Path) -> pd.Da
     for y, m in jobs:
         try:
             parts.append(_histdata_period(pair, y, m, cache))
-        except Exception as err:          # e.g. the current month is not published yet
+        except Exception as err:  # noqa: BLE001 — e.g. the current month is not published yet
             print(f"  {symbol} {y}{'' if m is None else f'-{m:02d}'}: {err}", flush=True)
         time.sleep(1)
     if not parts:
@@ -188,7 +188,7 @@ def probe(symbol: str = "EURUSD", day: str = "2025-06-03") -> None:
             df = _histdata_period(HISTDATA[sym], 2026, 1, Path("state/probe"))
             print(f"HistData {sym} 2026-01: {len(df):,} bars {df.index.min()} .. {df.index.max()}, "
                   f"first close {df.close.iloc[0]}, {time.time() - t0:.1f}s", flush=True)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             print(f"HistData {sym}: {type(e).__name__}: {e}", flush=True)
     d = pd.Timestamp(day, tz="UTC")
     for host in ("https://datafeed.dukascopy.com/datafeed", "http://datafeed.dukascopy.com/datafeed"):
@@ -201,7 +201,7 @@ def probe(symbol: str = "EURUSD", day: str = "2025-06-03") -> None:
                       f"type={r.headers.get('content-type')} body={r.content[:400]!r} "
                       f"retry-after={r.headers.get('retry-after')}", flush=True)
                 time.sleep(5)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 print(f"{url} UA={ua}: {type(e).__name__}: {e} after {time.time() - t0:.1f}s", flush=True)
 
 
