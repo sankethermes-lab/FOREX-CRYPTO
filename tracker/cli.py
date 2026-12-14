@@ -249,6 +249,10 @@ def cmd_sneaky_pivot(cfg, args):
     """Backtest "The Sneaky Pivot" (previous-day high/low sweep at the open) on Dukascopy 1-minute data."""
     from .sneaky_pivot import main as sneaky_main
 
+    if args.probe:
+        from .sneaky_pivot import probe
+        probe()
+        return
     sneaky_main(args.symbols or None, args.start, args.end, args.cache, args.dump)
 
 
@@ -430,6 +434,7 @@ def main(argv=None):
     sp2.add_argument("--end")
     sp2.add_argument("--cache", default="state/duka-v2")
     sp2.add_argument("--dump", action="store_true", help="also print every trade as CSV")
+    sp2.add_argument("--probe", action="store_true", help="only test the connection to the data server")
     mr = sub.add_parser("mt5-report", help="stats for the MT5 account's closed trades: is it working or luck?")
     mr.add_argument("--days", type=int, default=30)
     mr.add_argument("--symbol", help="only this pair")

@@ -117,6 +117,21 @@ def load_1m(symbol: str, start: str, end: str, cache: str | Path = "state/duka-v
     return df[~df.index.duplicated()]
 
 
+def probe(symbol: str = "EURUSD", day: str = "2025-06-03") -> None:
+    """Show exactly what the data server answers (status, size, timing) for one day file."""
+    d = pd.Timestamp(day, tz="UTC")
+    for host in ("https://datafeed.dukascopy.com/datafeed", "http://datafeed.dukascopy.com/datafeed"):
+        url = f"{host}/{INSTRUMENTS[symbol][0]}/{d.year}/{d.month - 1:02d}/{d.day:02d}/BID_candles_min_1.bi5"
+        for ua in ("Mozilla/5.0", None):
+            t0 = time.time()
+            try:
+                r = requests.get(url, timeout=30, headers={"User-Agent": ua} if ua else {})
+                print(f"{url} UA={ua}: HTTP {r.status_code}, {len(r.content)} bytes, {time.time() - t0:.1f}s, "
+                      f"type={r.headers.get('content-type')} first={r.content[:40]!r}", flush=True)
+            except Exception as e:
+                print(f"{url} UA={ua}: {type(e).__name__}: {e} after {time.time() - t0:.1f}s", flush=True)
+
+
 def to_15m(df1: pd.DataFrame) -> pd.DataFrame:
     return df1.resample("15min").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
 
