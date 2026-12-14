@@ -122,30 +122,33 @@ def to_15m(df1: pd.DataFrame) -> pd.DataFrame:
 @dataclass(frozen=True)
 class Variant:
     name: str
-    pd_def: str = "day"          # day = 17:00 New York trading day; rth = previous regular session only
-    swing_pick: str = "left"     # left = first swing met moving left; near = nearest in price
+    chart: str = "session"       # session = bars of the trading session only (indices: 09:30-16:00 New York, as the
+    #                              video's bar counts imply); full = 24-hour chart, day = 17:00 New York rollover.
+    #                              Forex/gold always use the full chart.
+    swing_pick: str = "left"     # left = first swing met walking left; near = nearest in price
     swing_k: int = 2             # bars each side for a confirmed swing
-    c1_rule: str = "strong"      # strong = opposite-colour candle that sweeps into the zone; any = just sweeps
-    c2_rule: str = "colour"      # colour = sneaky candle closes the trade's way; reclaim = closes back past PD line;
-    #                              any = no sneaky-candle filter (baseline: is candle 2 doing anything?)
+    c1_rule: str = "strong"      # strong = bearish (bullish for shorts) opening candle; any = any colour
+    c1_from_inside: bool = True  # candle 1 opens between the inner lines and drives through one of them
+    c2_rule: str = "colour"      # colour = sneaky candle closes the trade's way; reclaim = and closes back past the
+    #                              broken line; any = no sneaky-candle filter (baseline)
     entry_window: int = 1        # candles allowed for the break of candle 2's extreme (1 = only candle 3)
     first_n: int = 1             # which candles may be candle 1 (1 = only the opening candle)
     target: str = "pd"           # pd = PDH/PDL line; outer = next high above / low below; r2 = 2 x risk
-    stop_buf: float = 0.0        # extra stop distance as a fraction of the zone width
-    c1_from_above: bool = False  # candle 1 must OPEN on the far side of the line ("drove price down into")
+    stop_mode: str = "below_all"  # below_all = beyond min(L1, L2, outer line) + buffer; line = just beyond the line
+    buffer_pct: float = 0.00015  # stop buffer as a fraction of price (~1 ES point)
 
 
 VARIANTS = [
     Variant("faithful"),
+    Variant("sneaky must reclaim the line", c2_rule="reclaim"),
+    Variant("no sneaky filter (baseline)", c2_rule="any"),
     Variant("target outer line", target="outer"),
     Variant("target 2R", target="r2"),
-    Variant("sneaky must reclaim PD line", c2_rule="reclaim"),
-    Variant("no sneaky filter (baseline)", c2_rule="any"),
-    Variant("candle1 any colour", c1_rule="any"),
+    Variant("stop at the outer line", stop_mode="line"),
+    Variant("candle1 any colour/open", c1_rule="any", c1_from_inside=False),
     Variant("entry within 4 candles", entry_window=4),
     Variant("sweep in first hour", first_n=4, entry_window=4),
-    Variant("PD = regular session", pd_def="rth"),
-    Variant("candle1 opens above the line", c1_from_above=True),
+    Variant("24-hour chart (indices)", chart="full"),
     Variant("nearest swing line", swing_pick="near"),
     Variant("swing k=3", swing_k=3),
 ]
@@ -163,10 +166,11 @@ def swings(h, l, k):
     return sh, sl
 
 
-def outer_line(prices, flags, end_idx, k, beyond, side, pick, lookback):
-    """Swing extreme beyond ``beyond`` that was confirmed before bar ``end_idx``."""
-    lo = max(0, end_idx - lookback)
-    cand = [j for j in range(end_idx - k - 1, lo - 1, -1) if flags[j]
+def outer_line(prices, flags, start_idx, k, beyond, side, pick, lookback):
+    """Walk left from bar ``start_idx`` (exclusive): swing extremes beyond ``beyond``.
+    A swing at bar j is only known once bar j + k has closed, so j + k < start_idx."""
+    lo = max(0, start_idx - lookback)
+    cand = [j for j in range(start_idx - k - 1, lo - 1, -1) if flags[j]
             and (prices[j] > beyond if side > 0 else prices[j] < beyond)]
     if not cand:
         return np.nan
@@ -183,74 +187,84 @@ def find_trades(sym: str, df1: pd.DataFrame, v: Variant, session: str | None = N
     m15 = to_15m(df1)
     if len(m15) < 150:
         return []
+    local = m15.index.tz_convert(tz)
+    hm = np.asarray(local.strftime("%H:%M"))
+    session_chart = v.chart == "session" and group == "index"
+    if session_chart:                       # an RTH-only chart: only the session's bars exist
+        keep = (hm >= t_open) & (hm < t_close)
+        m15, local, hm = m15[keep], local[keep], hm[keep]
+        day = np.asarray(local.date)
+    else:                                   # 24-hour chart, trading day rolls at 17:00 New York
+        ny = m15.index.tz_convert("America/New_York")
+        day = np.asarray((ny + pd.Timedelta(hours=7)).date)
     o, h, l, c = (m15[x].to_numpy() for x in ("open", "high", "low", "close"))
     idx = m15.index
     sh, sl = swings(h, l, v.swing_k)
-    ny = idx.tz_convert("America/New_York")
-    tday = np.asarray((ny + pd.Timedelta(hours=7)).date)            # 17:00 NY rollover
-    local = idx.tz_convert(tz)
-    hhmm = local.strftime("%H:%M")
-    ldate = np.asarray(local.date)
-    open_pos = np.flatnonzero(hhmm == t_open)
-    rth_open, rth_close = SESSIONS["ny"][1], SESSIONS["ny"][2]
-    ny_hhmm = ny.strftime("%H:%M")
-    in_rth = (ny_hhmm >= rth_open) & (ny_hhmm < rth_close)
-    ny_date = np.asarray(ny.date)
+    first_of_day, open_of_day = {}, {}
+    for i, d in enumerate(day):
+        first_of_day.setdefault(d, i)
+        if hm[i] == t_open:
+            open_of_day.setdefault(d, i)
+    days = sorted(first_of_day)
     i1 = df1.index
     o1, h1, l1, c1m = (df1[x].to_numpy() for x in ("open", "high", "low", "close"))
+    ldate = np.asarray(local.date)
     trades = []
-    days_sorted = np.unique(tday)
-    day_rank = {d: i for i, d in enumerate(days_sorted)}
-    for p in open_pos:
-        d = tday[p]
-        r = day_rank.get(d, 0)
-        if r == 0:
+    bars_per_day = 30 if session_chart else 96
+    for r in range(1, len(days)):
+        d, prev = days[r], days[r - 1]
+        if d not in open_of_day:
             continue
-        if v.pd_def == "rth":
-            prev_ny = ny_date[(ny_date < ny_date[p]) & in_rth]
-            if not len(prev_ny):
-                continue
-            mask = (ny_date == prev_ny.max()) & in_rth
-        else:
-            mask = tday == days_sorted[r - 1]
-        if mask.sum() < 20:
-            continue
-        pdh, pdl = h[mask].max(), l[mask].min()
-        up_out = outer_line(h, sh, p, v.swing_k, pdh, +1, v.swing_pick, 96 * 20)
-        dn_out = outer_line(l, sl, p, v.swing_k, pdl, -1, v.swing_pick, 96 * 20)
+        p = open_of_day[d]
+        a, b = first_of_day[prev], first_of_day[d]          # previous day's bars [a, b)
+        if b - a < (12 if session_chart else 40):
+            continue                                       # half day / missing data
+        pdh, pdl = h[a:b].max(), l[a:b].min()
+        look = bars_per_day * 10
+        up_out = outer_line(h, sh, a, v.swing_k, pdh, +1, v.swing_pick, look)
+        dn_out = outer_line(l, sl, a, v.swing_k, pdl, -1, v.swing_pick, look)
         close_t = pd.Timestamp(f"{ldate[p]} {t_close}", tz=tz)
+        done = False
         for side, line, outer, tgt_pd, tgt_out in ((1, pdl, dn_out, pdh, up_out), (-1, pdh, up_out, pdl, dn_out)):
-            if np.isnan(outer):
+            if np.isnan(outer) or done:
                 continue
             for q in range(p, p + v.first_n):
-                if q + 2 >= len(m15) or idx[q + 2] >= close_t:
+                if q + 2 >= len(m15) or idx[q + 2] >= close_t or day[q + 2] != d:
                     break
-                swept = (l[q] < line and l[q] > outer) if side > 0 else (h[q] > line and h[q] < outer)
-                if not swept:
+                broke = (l[q] < line) if side > 0 else (h[q] > line)
+                if not broke:
                     continue
+                if v.c1_from_inside and not (pdl < o[q] < pdh):
+                    continue
+                if (h[q] > pdh) if side > 0 else (l[q] < pdl):
+                    continue                               # broke both lines: no clear side
+                if (c[q] < outer) if side > 0 else (c[q] > outer):
+                    continue                               # closed beyond the strongest buyer/seller
                 if v.c1_rule == "strong" and not ((c[q] < o[q]) if side > 0 else (c[q] > o[q])):
                     continue
-                if v.c1_from_above and not ((o[q] > line) if side > 0 else (o[q] < line)):
-                    continue
                 j = q + 1
-                ok_outer = (l[j] > outer) if side > 0 else (h[j] < outer)
                 colour = (c[j] > o[j]) if side > 0 else (c[j] < o[j])
                 reclaim = colour and ((c[j] > line) if side > 0 else (c[j] < line))
-                if not ok_outer or (v.c2_rule == "colour" and not colour) or (v.c2_rule == "reclaim" and not reclaim):
-                    continue                    # no confirmation; with first_n > 1 a later candle may still qualify
+                beyond = (c[j] < outer) if side > 0 else (c[j] > outer)
+                if beyond or (v.c2_rule == "colour" and not colour) or (v.c2_rule == "reclaim" and not reclaim):
+                    continue                               # no confirmation; with first_n > 1 a later candle may
                 entry_lvl = h[j] if side > 0 else l[j]
-                zone = abs(line - outer)
-                stop = outer - side * v.stop_buf * zone
-                t = _simulate(i1, o1, h1, l1, c1m, idx[j + 1], idx[j + 1] + pd.Timedelta(minutes=15 * v.entry_window),
+                buf = v.buffer_pct * c[j]
+                if v.stop_mode == "line":
+                    stop = outer - side * buf
+                else:
+                    stop = (min(l[q], l[j], outer) - buf) if side > 0 else (max(h[q], h[j], outer) + buf)
+                t = _simulate(i1, o1, h1, l1, c1m, idx[j] + pd.Timedelta(minutes=15),
+                              idx[j] + pd.Timedelta(minutes=15 * (1 + v.entry_window)),
                               close_t, side, entry_lvl, stop, tgt_pd, tgt_out, v.target)
                 if t:
                     risk = abs(t["entry"] - stop)
-                    if risk <= 0:
-                        break
-                    t.update(symbol=sym, group=group, day=str(d), side=side, risk=risk,
-                             r=t["gross"] / risk - spread / risk, cost_r=spread / risk,
-                             planned_rr=abs(t["target"] - t["entry"]) / risk if t["target"] else np.nan)
-                    trades.append(t)
+                    if risk > 0:
+                        t.update(symbol=sym, group=group, day=str(d), side=side, risk=risk,
+                                 r=t["gross"] / risk - spread / risk, cost_r=spread / risk,
+                                 planned_rr=abs(t["target"] - t["entry"]) / risk)
+                        trades.append(t)
+                        done = True                        # one trade per day
                 break
     return trades
 
@@ -325,8 +339,8 @@ def main(symbols: list[str] | None = None, start: str = "2023-12-01", end: str |
         for sess in sessions:
             vt = []
             for s, df1 in data.items():
-                if v.pd_def == "rth" and INSTRUMENTS[s][3] != "index":
-                    continue
+                if v.chart == "full" and INSTRUMENTS[s][3] != "index":
+                    continue                       # forex is always on the full chart: same as faithful
                 vt += find_trades(s, df1, v, sess)
             t = pd.DataFrame(vt)
             label = v.name + ("" if sess is None else " [New York open for every market]")

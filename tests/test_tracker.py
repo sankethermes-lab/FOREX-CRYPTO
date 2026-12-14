@@ -1332,10 +1332,11 @@ def _video_example(extra=()):
     put("2026-03-02 18:00", 6808, 6809, 6790.0, 6805)      # Monday: the "next low below"
     put("2026-03-03 15:00", 6812, 6824.4, 6811, 6815)      # previous day high
     put("2026-03-03 19:00", 6808, 6809, 6795.6, 6805)      # previous day low
-    put("2026-03-04 14:30", 6810, 6811, 6791.4, 6792.0)    # 09:30 NY opening candle sweeps into the zone
-    put("2026-03-04 14:45", 6792.0, 6797.0, 6791.6, 6796.6)  # sneaky candle (bullish, holds above 6790)
-    put("2026-03-04 15:00", 6796.6, 6812, 6796.0, 6811)    # entry candle breaks 6797
-    put("2026-03-04 15:15", 6811, 6826, 6810, 6825)        # reaches the previous day high
+    # the video's bars (chart header values)
+    put("2026-03-04 14:30", 6808.40, 6809.20, 6790.60, 6791.40)   # 09:30 NY opening candle drives into the zone
+    put("2026-03-04 14:45", 6791.40, 6796.40, 6788.60, 6795.80)   # sneaky candle: wicks below 6790, closes green
+    put("2026-03-04 15:00", 6795.80, 6812.00, 6795.20, 6811.00)   # entry candle: dips, then breaks 6796.40
+    put("2026-03-04 15:15", 6811.00, 6827.13, 6810.00, 6825.00)   # reaches the previous day high
     for e in extra:
         put(*e)
     return _bars_1m(spec)
@@ -1348,21 +1349,25 @@ def test_sneaky_pivot_takes_the_video_trade():
     assert len(trades) == 1
     t = trades[0]
     assert t["side"] == 1 and t["exit"] == "target"
-    assert t["entry"] == pytest.approx(6797.0, abs=0.05) and t["target"] == pytest.approx(6824.4)
-    assert t["risk"] == pytest.approx(7.0, abs=0.05)
-    assert t["r"] == pytest.approx((6824.4 - 6797.0) / 7.0 - 0.5 / 7.0, abs=0.02)
+    stop = 6788.60 - 0.00015 * 6795.80                    # below the sneaky wick (the video's stop is ~6787.4)
+    assert t["entry"] == pytest.approx(6796.40, abs=0.01) and t["target"] == pytest.approx(6824.4)
+    assert t["risk"] == pytest.approx(6796.40 - stop, abs=0.01)
+    assert t["r"] == pytest.approx((6824.4 - 6796.40 - 0.5) / (6796.40 - stop), abs=0.01)    # ~ +3.1R
 
 
 def test_sneaky_pivot_needs_the_sneaky_candle_and_the_big_buyer():
     from tracker.sneaky_pivot import Variant, find_trades
-    bear = _video_example([("2026-03-04 14:45", 6796.6, 6797.0, 6791.6, 6792.0)])   # candle 2 bearish
+    bear = _video_example([("2026-03-04 14:45", 6795.80, 6796.40, 6788.60, 6791.40)])   # candle 2 bearish
     assert find_trades("US500", bear, Variant("faithful")) == []
     assert len(find_trades("US500", bear, Variant("no filter", c2_rule="any"))) == 1
-    deep = _video_example([("2026-03-04 14:30", 6810, 6811, 6789.0, 6792.0)])       # candle 1 breaks 6790
+    deep = _video_example([("2026-03-04 14:30", 6808.40, 6809.20, 6788.00, 6789.50)])  # candle 1 CLOSES below 6790
     assert find_trades("US500", deep, Variant("faithful")) == []
-    stopped = _video_example([("2026-03-04 15:15", 6811, 6812, 6788.0, 6789.0)])    # entry, then the big buyer breaks
+    thin = _video_example([("2026-03-04 14:45", 6791.40, 6795.00, 6788.60, 6794.90)])  # green, but under the line
+    assert len(find_trades("US500", thin, Variant("faithful"))) == 1
+    assert find_trades("US500", thin, Variant("reclaim", c2_rule="reclaim")) == []
+    stopped = _video_example([("2026-03-04 15:15", 6811.00, 6812.00, 6786.00, 6787.00)])  # entry, then stopped out
     t = find_trades("US500", stopped, Variant("faithful"))
-    assert len(t) == 1 and t[0]["exit"] == "stop" and t[0]["r"] == pytest.approx(-1 - 0.5 / 7.0, abs=0.02)
+    assert len(t) == 1 and t[0]["exit"] == "stop" and t[0]["r"] == pytest.approx(-1 - 0.5 / t[0]["risk"], abs=0.01)
 
 
 def test_dukascopy_minute_file_decoding(tmp_path, monkeypatch):
