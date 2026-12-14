@@ -70,14 +70,15 @@ def _duka_day(name: str, day: pd.Timestamp, cache: Path, scale_range) -> pd.Data
     if f.exists():
         return pd.read_pickle(f)
     url = DUKA_URL.format(sym=name, y=day.year, m=day.month - 1, d=day.day)
-    raw = b""
+    raw, answered = b"", False
     for attempt in range(4):
         try:
             r = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
             if r.status_code == 404:
+                answered = True
                 break
             r.raise_for_status()
-            raw = r.content
+            raw, answered = r.content, True
             break
         except requests.RequestException:
             time.sleep(1 + 2 * attempt)
@@ -86,22 +87,24 @@ def _duka_day(name: str, day: pd.Timestamp, cache: Path, scale_range) -> pd.Data
         data = lzma.decompress(raw)
         n = len(data) // 24
         rows = struct.iter_unpack(">IIIIIf", data[: n * 24])
-        arr = np.array([r[:5] for r in rows], dtype=float)
+        arr = np.array([r[:6] for r in rows], dtype=float)
         if len(arr):
-            secs, o, c, lo, hi = arr.T
+            secs, o, c, lo, hi, vol = arr.T
             # pick the power-of-ten divisor that puts prices in the plausible range
             med = np.median(c)
             div = next((10.0 ** k for k in range(7) if scale_range[0] <= med / 10.0 ** k <= scale_range[1]), 1e5)
             idx = pd.to_datetime(day.value // 10**9 + secs.astype("int64"), unit="s", utc=True)
             df = pd.DataFrame({"open": o / div, "high": hi / div, "low": lo / div, "close": c / div}, index=idx)
-            df = df[(df.high >= df.low) & (df.close > 0)]
-            df = df[~((df.open == df.close) & (df.high == df.low) & (df.close.diff() == 0))]  # flat filler minutes
-    f.parent.mkdir(parents=True, exist_ok=True)
-    df.to_pickle(f)
+            # Dukascopy pads closed hours with flat zero-volume minutes: drop them (as dukascopy-node's ignoreFlats)
+            df = df[(df.high >= df.low) & (df.close > 0) & (vol > 0)]
+    recent = day >= pd.Timestamp.now(tz="UTC").normalize() - pd.Timedelta(days=2)
+    if answered and not (recent and df.empty):          # never cache failures or not-yet-published days
+        f.parent.mkdir(parents=True, exist_ok=True)
+        df.to_pickle(f)
     return df
 
 
-def load_1m(symbol: str, start: str, end: str, cache: str | Path = "state/duka", workers: int = 12) -> pd.DataFrame:
+def load_1m(symbol: str, start: str, end: str, cache: str | Path = "state/duka-v2", workers: int = 12) -> pd.DataFrame:
     name, rng, _, _ = INSTRUMENTS[symbol]
     days = [d for d in pd.date_range(start, end, freq="D", tz="UTC") if d.weekday() != 5]
     cache = Path(cache)
@@ -136,6 +139,8 @@ class Variant:
     target: str = "pd"           # pd = PDH/PDL line; outer = next high above / low below; r2 = 2 x risk
     stop_mode: str = "below_all"  # below_all = beyond min(L1, L2, outer line) + buffer; line = just beyond the line
     buffer_pct: float = 0.00015  # stop buffer as a fraction of price (~1 ES point)
+    c1_min_body: float = 0.0     # candle 1 body must be at least this fraction of its range ("very strong bold")
+    min_rr: float = 0.0          # skip the trade if the target is less than this many R away
 
 
 VARIANTS = [
@@ -146,6 +151,8 @@ VARIANTS = [
     Variant("target 2R", target="r2"),
     Variant("stop at the outer line", stop_mode="line"),
     Variant("candle1 any colour/open", c1_rule="any", c1_from_inside=False),
+    Variant("candle1 strong body (60%+)", c1_min_body=0.6),
+    Variant("only with 2R+ room to target", min_rr=2.0),
     Variant("entry within 4 candles", entry_window=4),
     Variant("sweep in first hour", first_n=4, entry_window=4),
     Variant("24-hour chart (indices)", chart="full"),
@@ -211,14 +218,15 @@ def find_trades(sym: str, df1: pd.DataFrame, v: Variant, session: str | None = N
     ldate = np.asarray(local.date)
     trades = []
     bars_per_day = 30 if session_chart else 96
-    for r in range(1, len(days)):
-        d, prev = days[r], days[r - 1]
-        if d not in open_of_day:
-            continue
+    min_bars = 12 if session_chart else 40
+    nxt = {days[i]: (first_of_day[days[i + 1]] if i + 1 < len(days) else len(day)) for i in range(len(days))}
+    full_days = [x for x in days if nxt[x] - first_of_day[x] >= min_bars]
+    for r in range(1, len(full_days)):
+        d, prev = full_days[r], full_days[r - 1]           # previous FULL day (skips stubs and half days)
+        if d not in open_of_day or (pd.Timestamp(d) - pd.Timestamp(prev)).days > 4:
+            continue                                       # data gap: the "previous day" would be stale
         p = open_of_day[d]
-        a, b = first_of_day[prev], first_of_day[d]          # previous day's bars [a, b)
-        if b - a < (12 if session_chart else 40):
-            continue                                       # half day / missing data
+        a, b = first_of_day[prev], nxt[prev]               # previous day's bars [a, b)
         pdh, pdl = h[a:b].max(), l[a:b].min()
         look = bars_per_day * 10
         up_out = outer_line(h, sh, a, v.swing_k, pdh, +1, v.swing_pick, look)
@@ -242,6 +250,8 @@ def find_trades(sym: str, df1: pd.DataFrame, v: Variant, session: str | None = N
                     continue                               # closed beyond the strongest buyer/seller
                 if v.c1_rule == "strong" and not ((c[q] < o[q]) if side > 0 else (c[q] > o[q])):
                     continue
+                if v.c1_min_body and abs(c[q] - o[q]) < v.c1_min_body * (h[q] - l[q]):
+                    continue
                 j = q + 1
                 colour = (c[j] > o[j]) if side > 0 else (c[j] < o[j])
                 reclaim = colour and ((c[j] > line) if side > 0 else (c[j] < line))
@@ -257,6 +267,8 @@ def find_trades(sym: str, df1: pd.DataFrame, v: Variant, session: str | None = N
                 t = _simulate(i1, o1, h1, l1, c1m, idx[j] + pd.Timedelta(minutes=15),
                               idx[j] + pd.Timedelta(minutes=15 * (1 + v.entry_window)),
                               close_t, side, entry_lvl, stop, tgt_pd, tgt_out, v.target)
+                if t and v.min_rr and abs(t["target"] - t["entry"]) < v.min_rr * abs(t["entry"] - stop):
+                    t = None                               # not enough room left to the target
                 if t:
                     risk = abs(t["entry"] - stop)
                     if risk > 0:
@@ -313,8 +325,10 @@ def summarize(t: pd.DataFrame) -> dict:
     t = t.sort_values("time")
     cut = int(len(t) * 2 / 3)
     rep = report(t.r)
-    return {"trades": len(t), "win_%": round(100 * (t.r > 0).mean(), 1), "avg_R": round(t.r.mean(), 3),
-            "total_R": round(t.r.sum(), 1), "t": rep.get("t_stat"), "max_dd_R": rep.get("max_drawdown_pips"),
+    daily = report(t.groupby("day").r.mean())          # same-day trades are correlated: judge luck per day
+    return {"trades": len(t), "days": t.day.nunique(), "win_%": round(100 * (t.r > 0).mean(), 1),
+            "avg_R": round(t.r.mean(), 3), "total_R": round(t.r.sum(), 1), "t": rep.get("t_stat"),
+            "t_daily": daily.get("t_stat"), "max_dd_R": rep.get("max_drawdown_pips"),
             "first_2/3_R": round(t.r.iloc[:cut].mean(), 3) if cut else np.nan,
             "last_1/3_R": round(t.r.iloc[cut:].mean(), 3) if cut < len(t) else np.nan,
             "target_%": round(100 * (t.exit == "target").mean(), 1),
@@ -322,7 +336,7 @@ def summarize(t: pd.DataFrame) -> dict:
 
 
 def main(symbols: list[str] | None = None, start: str = "2023-12-01", end: str | None = None,
-         cache: str = "state/duka", dump: bool = False) -> pd.DataFrame:
+         cache: str = "state/duka-v2", dump: bool = False) -> pd.DataFrame:
     end = end or (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     symbols = symbols or list(INSTRUMENTS)
     data = {}

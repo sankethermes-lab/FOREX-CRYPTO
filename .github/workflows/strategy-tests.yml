@@ -57,9 +57,9 @@ jobs:
         if: inputs.suite == 'sneaky'
         uses: actions/cache@v4
         with:
-          path: state/duka
-          key: duka-${{ github.run_id }}
-          restore-keys: duka-
+          path: state/duka-v2
+          key: duka-v2-${{ github.run_id }}
+          restore-keys: duka-v2-
       - name: The Sneaky Pivot (previous-day high/low sweep at the open)
         if: inputs.suite == 'sneaky'
         env:

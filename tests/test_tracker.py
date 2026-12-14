@@ -1375,6 +1375,7 @@ def test_dukascopy_minute_file_decoding(tmp_path, monkeypatch):
     import struct
     from tracker import sneaky_pivot as S
     recs = b"".join(struct.pack(">IIIIIf", 60 * i, 5800000 + i, 5800500, 5799000, 5801000, 1.0) for i in range(3))
+    recs += b"".join(struct.pack(">IIIIIf", 60 * i, 5800500, 5800500, 5800500, 5800500, 0.0) for i in range(3, 9))
     blob = lzma.compress(recs, format=lzma.FORMAT_ALONE)
 
     class R:
@@ -1382,7 +1383,7 @@ def test_dukascopy_minute_file_decoding(tmp_path, monkeypatch):
         def raise_for_status(self): pass
     monkeypatch.setattr(S.requests, "get", lambda *a, **k: R())
     df = S._duka_day("USA500IDXUSD", pd.Timestamp("2026-03-04", tz="UTC"), tmp_path, (1000, 20000))
-    assert len(df) == 3 and df.index[1] == pd.Timestamp("2026-03-04 00:01", tz="UTC")
+    assert len(df) == 3 and df.index[1] == pd.Timestamp("2026-03-04 00:01", tz="UTC")   # zero-volume fillers dropped
     assert df.open.iloc[0] == pytest.approx(5800.0) and df.high.iloc[0] == pytest.approx(5801.0)
     again = S._duka_day("USA500IDXUSD", pd.Timestamp("2026-03-04", tz="UTC"), tmp_path, (1000, 20000))
     assert again.equals(df)                                              # served from the cache

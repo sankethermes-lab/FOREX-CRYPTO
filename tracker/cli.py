@@ -428,7 +428,7 @@ def main(argv=None):
     sp2.add_argument("symbols", nargs="*", help="e.g. US500 NAS100 EURUSD (default: all)")
     sp2.add_argument("--start", default="2023-12-01")
     sp2.add_argument("--end")
-    sp2.add_argument("--cache", default="state/duka")
+    sp2.add_argument("--cache", default="state/duka-v2")
     sp2.add_argument("--dump", action="store_true", help="also print every trade as CSV")
     mr = sub.add_parser("mt5-report", help="stats for the MT5 account's closed trades: is it working or luck?")
     mr.add_argument("--days", type=int, default=30)
