@@ -26,9 +26,12 @@ local cache. Times are UTC; sessions follow New York / London clocks (summer tim
 from __future__ import annotations
 
 import concurrent.futures as cf
+import io
 import lzma
+import re
 import struct
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,6 +58,13 @@ INSTRUMENTS = {
     "EURJPY": ("EURJPY", (90, 250), 0.02, "forex"),
     "XAUUSD": ("XAUUSD", (1000, 8000), 0.35, "metal"),
 }
+
+# HistData.com names (free 1-minute history since ~2010; times are EST without daylight saving, i.e. UTC-5)
+HISTDATA = {"US500": "SPXUSD", "NAS100": "NSXUSD", "GER40": "GRXEUR", "EURUSD": "EURUSD", "GBPUSD": "GBPUSD",
+            "USDJPY": "USDJPY", "AUDUSD": "AUDUSD", "USDCAD": "USDCAD", "GBPJPY": "GBPJPY", "EURJPY": "EURJPY",
+            "XAUUSD": "XAUUSD"}
+HD_PAGE = "https://www.histdata.com/download-free-forex-historical-data/?/ascii/1-minute-bar-quotes/{pair}/{period}"
+HD_GET = "https://www.histdata.com/get.php"
 
 # session opens: (timezone, open "HH:MM", close "HH:MM")
 SESSIONS = {"ny": ("America/New_York", "09:30", "16:00"),
@@ -117,8 +127,69 @@ def load_1m(symbol: str, start: str, end: str, cache: str | Path = "state/duka-v
     return df[~df.index.duplicated()]
 
 
+def _histdata_period(pair: str, year: int, month: int | None, cache: Path) -> pd.DataFrame:
+    """One HistData file: a whole past year, or one month of the current year."""
+    tag = f"{year}" if month is None else f"{year}{month:02d}"
+    f = cache / "histdata" / pair / f"{tag}.pkl"
+    if f.exists():
+        return pd.read_pickle(f)
+    s = requests.Session()
+    s.headers["User-Agent"] = "Mozilla/5.0"
+    period = f"{year}" if month is None else f"{year}/{month}"
+    page = s.get(HD_PAGE.format(pair=pair.lower(), period=period), timeout=60)
+    m = re.search(r'id="tk"\s+value="([^"]+)"', page.text) or re.search(r'name="tk"[^>]*value="([^"]+)"', page.text)
+    if page.status_code != 200 or not m:
+        raise RuntimeError(f"HistData page {pair} {period}: HTTP {page.status_code}, no download token")
+    r = s.post(HD_GET, timeout=300, headers={"Referer": page.url},
+               data={"tk": m.group(1), "date": str(year), "datemonth": tag, "platform": "ASCII",
+                     "timeframe": "M1", "fxpair": pair.upper()})
+    if r.status_code != 200 or r.content[:2] != b"PK":
+        raise RuntimeError(f"HistData download {pair} {tag}: HTTP {r.status_code}, {len(r.content)} bytes")
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    name = next(n for n in z.namelist() if n.lower().endswith(".csv"))
+    df = pd.read_csv(z.open(name), sep=";", header=None, names=["t", "open", "high", "low", "close", "v"])
+    t = pd.to_datetime(df.t, format="%Y%m%d %H%M%S") + pd.Timedelta(hours=5)      # EST (fixed) -> UTC
+    df = df[["open", "high", "low", "close"]].astype(float).set_index(t.dt.tz_localize("UTC"))
+    df.index.name = None
+    f.parent.mkdir(parents=True, exist_ok=True)
+    df.to_pickle(f)
+    return df
+
+
+def load_histdata(symbol: str, start: str, end: str, cache: str | Path) -> pd.DataFrame:
+    pair, cache = HISTDATA[symbol], Path(cache)
+    s, e = pd.Timestamp(start), pd.Timestamp(end)
+    this_year = pd.Timestamp.now(tz="UTC").year
+    jobs = []
+    for y in range(s.year, e.year + 1):
+        if y < this_year:
+            jobs.append((y, None))
+        else:
+            jobs += [(y, m) for m in range(1, 13) if pd.Timestamp(y, m, 1) <= e]
+    parts = []
+    for y, m in jobs:
+        try:
+            parts.append(_histdata_period(pair, y, m, cache))
+        except Exception as err:          # e.g. the current month is not published yet
+            print(f"  {symbol} {y}{'' if m is None else f'-{m:02d}'}: {err}", flush=True)
+        time.sleep(1)
+    if not parts:
+        return pd.DataFrame(columns=["open", "high", "low", "close"])
+    df = pd.concat(parts).sort_index()
+    df = df[~df.index.duplicated()]
+    return df[(df.index >= s.tz_localize("UTC")) & (df.index <= e.tz_localize("UTC") + pd.Timedelta(days=1))]
+
+
 def probe(symbol: str = "EURUSD", day: str = "2025-06-03") -> None:
-    """Show exactly what the data server answers (status, size, timing) for one day file."""
+    """Show exactly what the data servers answer for one small request each."""
+    for sym in ("US500", "EURUSD"):
+        t0 = time.time()
+        try:
+            df = _histdata_period(HISTDATA[sym], 2026, 1, Path("state/probe"))
+            print(f"HistData {sym} 2026-01: {len(df):,} bars {df.index.min()} .. {df.index.max()}, "
+                  f"first close {df.close.iloc[0]}, {time.time() - t0:.1f}s", flush=True)
+        except Exception as e:
+            print(f"HistData {sym}: {type(e).__name__}: {e}", flush=True)
     d = pd.Timestamp(day, tz="UTC")
     for host in ("https://datafeed.dukascopy.com/datafeed", "http://datafeed.dukascopy.com/datafeed"):
         url = f"{host}/{INSTRUMENTS[symbol][0]}/{d.year}/{d.month - 1:02d}/{d.day:02d}/BID_candles_min_1.bi5"
@@ -355,11 +426,11 @@ def summarize(t: pd.DataFrame) -> dict:
 def main(symbols: list[str] | None = None, start: str = "2023-12-01", end: str | None = None,
          cache: str = "state/duka-v2", dump: bool = False) -> pd.DataFrame:
     end = end or (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    symbols = symbols or list(INSTRUMENTS)
+    symbols = symbols or list(HISTDATA)
     data = {}
     for s in symbols:
         t0 = time.time()
-        df1 = load_1m(s, start, end, cache)
+        df1 = load_histdata(s, start, end, cache) if s in HISTDATA else load_1m(s, start, end, cache)
         print(f"{s}: {len(df1):,} 1-minute bars {df1.index.min()} .. {df1.index.max()} ({time.time() - t0:.0f}s)",
               flush=True)
         if len(df1) > 10000:
