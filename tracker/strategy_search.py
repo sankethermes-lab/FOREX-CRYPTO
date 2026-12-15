@@ -45,7 +45,11 @@ MARKETS = {
     "BTCUSD": ("bn", "BTCUSDT", "crypto", 0.0006, 0.15), "ETHUSD": ("bn", "ETHUSDT", "crypto", 0.0008, 0.15),
     "BNBUSD": ("bn", "BNBUSDT", "crypto", 0.001, 0.15), "XRPUSD": ("bn", "XRPUSDT", "crypto", 0.001, 0.15),
     "ADAUSD": ("bn", "ADAUSDT", "crypto", 0.001, 0.15), "LTCUSD": ("bn", "LTCUSDT", "crypto", 0.001, 0.15),
+    # Indian indices (legal for Indian residents via NSE: index ETFs, futures/options). Daily only.
+    # Cost: ~0.05% per round trip (brokerage, STT, slippage), no overnight financing on an ETF.
+    "NIFTY50": ("yf", "^NSEI", "india", 0.0005, 0.0), "BANKNIFTY": ("yf", "^NSEBANK", "india", 0.0005, 0.0),
 }
+PCT_SPREAD = ("crypto", "india")      # groups whose spread is a fraction of price
 
 
 # ------------------------------------------------------------------------ data ---------------
@@ -95,6 +99,21 @@ def daily_from_hourly(h1: pd.DataFrame) -> pd.DataFrame:
 
 def four_hour(h1: pd.DataFrame) -> pd.DataFrame:
     return h1.resample("4h").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+
+
+def load_yahoo_daily(ticker: str) -> pd.DataFrame:
+    import requests
+
+    r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
+                     params={"interval": "1d", "range": "max"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+    r.raise_for_status()
+    res = r.json()["chart"]["result"][0]
+    q = res["indicators"]["quote"][0]
+    df = pd.DataFrame({k: q[k] for k in ("open", "high", "low", "close")},
+                      index=pd.to_datetime(res["timestamp"], unit="s", utc=True)).dropna()
+    df = df[(df.high >= df.low) & (df.close > 0) & (df.high > df.low)]       # drop no-trade/holiday stubs
+    df.index = df.index.normalize() + pd.Timedelta(hours=10)                   # ~ the NSE close (15:30 IST)
+    return df[~df.index.duplicated()]
 
 
 def load_crypto(ticker: str, tf: str) -> pd.DataFrame:
@@ -352,7 +371,7 @@ def with_costs(tr: list[dict], name: str) -> pd.DataFrame:
     if t.empty:
         return t
     _, _, group, spread, fin = MARKETS[name]
-    sp = spread * t.entry if group == "crypto" else spread
+    sp = spread * t.entry if group in PCT_SPREAD else spread
     nights = ((t.exit_time - t.entry_time).dt.total_seconds() / 86400).round().clip(lower=0)
     cost = sp + fin / 365 * nights * t.entry
     t["gross_r"] = (t.exit - t.entry) * t.side / t.risk
@@ -400,6 +419,8 @@ def collect(names: list[str], start_year: int, cache: Path) -> dict:
                 if len(h1) < 1000:
                     continue
                 data[name] = {"1d": daily_from_hourly(h1), "4h": four_hour(h1)}
+            elif src == "yf":
+                data[name] = {"1d": load_yahoo_daily(ticker), "4h": None}
             else:
                 data[name] = {"1d": load_crypto(ticker, "1d"), "4h": load_crypto(ticker, "4h")}
         except Exception as err:  # noqa: BLE001
@@ -421,7 +442,9 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
         for k, params in enumerate(grid):
             parts = []
             for name, d in data.items():
-                if fam == "tom" and MARKETS[name][2] not in ("index", "metal", "crypto"):
+                if fam == "tom" and MARKETS[name][2] not in ("index", "metal", "crypto", "india"):
+                    continue
+                if d[tf] is None:
                     continue
                 parts.append(with_costs(fn(d[tf], **params), name))
             t = pd.concat([p for p in parts if not p.empty], ignore_index=True) if parts else pd.DataFrame()
