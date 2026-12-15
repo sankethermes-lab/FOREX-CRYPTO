@@ -105,7 +105,9 @@ def load_yahoo_daily(ticker: str) -> pd.DataFrame:
     import requests
 
     r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
-                     params={"interval": "1d", "range": "max"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+                     params={"interval": "1d", "period1": 1104537600,                  # 2005-01-01; range=max
+                             "period2": int(time.time())},                              # silently goes monthly
+                     headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
     r.raise_for_status()
     res = r.json()["chart"]["result"][0]
     q = res["indicators"]["quote"][0]
@@ -385,7 +387,7 @@ def monthly_t(t: pd.DataFrame) -> tuple[float, float]:
     """Portfolio view: sum of R per calendar month (empty months = 0); t-stat and yearly Sharpe."""
     if t.empty:
         return np.nan, np.nan
-    m = t.groupby(t.exit_time.dt.to_period("M")).r.sum()
+    m = t.groupby(t.exit_time.dt.tz_localize(None).dt.to_period("M")).r.sum()
     full = pd.period_range(m.index.min(), m.index.max(), freq="M")
     m = m.reindex(full, fill_value=0.0)
     if len(m) < 6 or m.std() == 0:
@@ -427,6 +429,8 @@ def collect(names: list[str], start_year: int, cache: Path) -> dict:
             print(f"{name}: no data ({err})", flush=True)
             continue
         d = data[name]["1d"]
+        if len(d) > 1 and (d.index[1:] - d.index[:-1]).median() > pd.Timedelta(days=5):
+            raise RuntimeError(f"{name}: data is not daily")
         print(f"{name}: {len(d)} days {d.index.min():%Y-%m-%d} .. {d.index.max():%Y-%m-%d} ({time.time() - t0:.0f}s)",
               flush=True)
     return data
@@ -488,8 +492,9 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
     robust = best[(best.group != "ALL") & (best.OOS_avg_R > 0) & (best.IS_avg_R > 0) & (best.OOS_t_month >= 2)]
     print("\nROBUST: positive before AND after 2020, monthly t >= 2 out of sample:")
     print(robust.to_string(index=False) if not robust.empty else "  none")
+    keep = [k for k in keep if not k.empty]
     if dump and keep:
-        allo = pd.concat([k for k in keep if not k.empty], ignore_index=True)
+        allo = pd.concat(keep, ignore_index=True)
         print("\n----- BEGIN CSV -----")
         print(allo.to_csv(index=False, float_format="%.6g"))
         print("----- END CSV -----")
