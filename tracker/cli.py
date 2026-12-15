@@ -267,7 +267,7 @@ def cmd_dip_buyer(cfg, args):
     """Daily dip-buyer alerts (RSI(2) on the S&P 500 / Nasdaq 100) — the strategy that passed every test."""
     from .dip_buyer import main as dip_main
 
-    dip_main(cfg, send=args.send, any_day=args.any_day)
+    dip_main(cfg, send=args.send, any_day=args.any_day, status=args.status)
 
 
 def cmd_mt5_report(cfg, args):
@@ -445,6 +445,7 @@ def main(argv=None):
     db = sub.add_parser("dip-buyer", help="today's dip-buyer alerts (run after the US close)")
     db.add_argument("--send", action="store_true", help="send the alerts to Telegram")
     db.add_argument("--any-day", action="store_true", help="report on the latest close even if not today")
+    db.add_argument("--status", action="store_true", help="always send a status line (markets, RSI, positions)")
     ss2 = sub.add_parser("strategy-search", help="walk-forward search for a strategy that holds up out of sample")
     ss2.add_argument("symbols", nargs="*", help="e.g. US500 EURUSD XAUUSD BTCUSD (default: all)")
     ss2.add_argument("--start-year", type=int, default=2012)

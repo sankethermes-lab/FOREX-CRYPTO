@@ -129,7 +129,7 @@ def messages(res: dict, s: dict) -> list[str]:
 
 
 def scan(cfg: dict | None = None, now: pd.Timestamp | None = None, loader=load_yahoo_daily,
-         any_day: bool = False) -> tuple[list[str], list[dict]]:
+         any_day: bool = False, status: bool = False) -> tuple[list[str], list[dict]]:
     """Today's alerts. Only acts on a bar that closed TODAY (New York date): a run on a holiday or a
     repeated run must not resend yesterday's alerts. ``any_day`` = report on the latest bar anyway."""
     s = settings(cfg)
@@ -153,8 +153,8 @@ def scan(cfg: dict | None = None, now: pd.Timestamp | None = None, loader=load_y
         if any_day or df.index[-1].tz_convert("America/New_York").date() == today:
             msgs += messages(res, s)
     hb = s.get("heartbeat_weekday")
-    if not msgs and hb is not None and now.tz_convert("America/New_York").weekday() == hb:
-        lines = ["✅ Dip-buyer running — no setups today."]
+    if status or (not msgs and hb is not None and now.tz_convert("America/New_York").weekday() == hb):
+        lines = ["✅ Dip-buyer running." + ("" if msgs else " No setups today.")]
         for r in results:
             state = (f"open since {r['open_since']:%d %b} ({r['open_r']:+.2f}R)" if r["open"] is not None
                      else "no position")
@@ -164,8 +164,8 @@ def scan(cfg: dict | None = None, now: pd.Timestamp | None = None, loader=load_y
     return msgs, results
 
 
-def main(cfg: dict | None = None, send: bool = False, any_day: bool = False) -> list[str]:
-    msgs, _ = scan(cfg, any_day=any_day)
+def main(cfg: dict | None = None, send: bool = False, any_day: bool = False, status: bool = False) -> list[str]:
+    msgs, _ = scan(cfg, any_day=any_day, status=status)
     if not msgs:
         print("Dip-buyer: nothing to report today.")
     for m in msgs:
