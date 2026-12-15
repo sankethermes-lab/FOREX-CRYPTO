@@ -1531,3 +1531,87 @@ def test_dip_buyer_drops_an_unfinished_day():
     assert len(D.drop_unfinished(df, after_close)) == len(df)
     assert D.lot_size(1100, 1, 100, 1.0) == (0.11, 11.0)
     assert D.lot_size(50, 1, 300, 1.0) == (0.0, 3.0)          # can't fit: reports 0.01-lot risk
+
+
+# ---------------------------------------------------------------- review fixes + fresh-data check
+def test_long_only_drops_short_signals():
+    from tracker import strategy_search as S
+    df = _daily_walk(drift=-0.001)
+    assert any(t["side"] < 0 for t in S.s_donchian(df, 20, "both"))
+    with S.long_only():
+        tr = S.s_donchian(df, 20, "both")
+    assert tr and all(t["side"] > 0 for t in tr)
+    assert any(t["side"] < 0 for t in S.s_donchian(df, 20, "both"))         # switched off again afterwards
+
+
+def test_stop_too_close_after_gap_is_skipped():
+    from tracker import strategy_search as S
+    df = _daily_walk(n=60, drift=0.0)
+    k = 40
+    a = S.atr(*(df[x].to_numpy(float) for x in ("high", "low", "close")))[k]
+    o = df.close.iloc[k - 1]
+    df.iloc[k, :4] = [o, o + 3 * a, o - 0.1 * a, o + 2.9 * a]               # huge up candle -> fade short
+    stop = o + 3 * a + 0.25 * a
+    df.iloc[k + 1, 0] = stop - 0.01 * a                                       # next open gaps right under the stop
+    tr = S.s_fade(df, k=2.0, hold=1)
+    assert not any(t["entry_time"] == df.index[k + 1] for t in tr)
+    df.iloc[k + 1, 0] = o + 2.9 * a                                           # normal open -> trade taken
+    df.iloc[k + 1, 1] = max(df.iloc[k + 1, 1], df.iloc[k + 1, 0])
+    tr = S.s_fade(df, k=2.0, hold=1)
+    assert any(t["entry_time"] == df.index[k + 1] and t["side"] == -1 for t in tr)
+
+
+def test_four_hour_bars_follow_the_new_york_rollover():
+    from tracker import strategy_search as S
+    idx = pd.date_range("2024-03-04", "2024-03-20", freq="1h", tz="UTC")     # spans the US DST change
+    idx = idx[idx.tz_convert("America/New_York").dayofweek < 5]
+    h1 = pd.DataFrame({"open": 1.0, "high": 1.1, "low": 0.9, "close": 1.0}, index=idx)
+    h4 = S.four_hour(h1)
+    hours = set(h4.index.tz_convert("America/New_York").hour)
+    assert hours <= {17, 21, 1, 5, 9, 13}, hours
+
+
+def test_stats_use_the_evaluation_window():
+    from tracker import strategy_search as S
+    t = pd.DataFrame({"entry_time": pd.to_datetime(["2021-03-01", "2021-06-01"], utc=True),
+                      "exit_time": pd.to_datetime(["2021-03-05", "2021-06-05"], utc=True),
+                      "r": [1.0, 1.0], "gross_r": [1.0, 1.0], "nights": [4, 4], "symbol": "X"})
+    s = S.stats(t, pd.Timestamp("2020-01-01", tz="UTC"), pd.Timestamp("2024-01-01", tz="UTC"))
+    assert s["per_yr"] == 0.5 and s["yrs_pos"] == "1/5"                       # 2020-2024: one positive year
+
+
+def test_after_last_hole_keeps_only_data_after_a_missing_month():
+    from tracker import strategy_search as S
+    df = _daily_walk(n=300)
+    holed = pd.concat([df.iloc[:100], df.iloc[130:]])
+    out = S.after_last_hole(holed)
+    assert out.index[0] == df.index[130] and len(S.after_last_hole(df)) == len(df)
+
+
+def test_rsi2_confirm_uses_the_live_rule_and_runs(capsys):
+    from tracker import dip_buyer as D
+    from tracker import rsi2_confirm as R
+    assert R.FROZEN == {"thr": D.DEFAULTS["rsi_below"], "stop_atr": D.DEFAULTS["stop_atr"]}
+
+    def loader(tk):
+        df = _daily_walk(n=2600, seed=abs(hash(tk)) % 1000, drift=0.0004)
+        df.index = pd.bdate_range("2000-01-03", periods=len(df), tz="UTC") + pd.Timedelta(hours=10)
+        return df
+    out = R.main(["^GSPC", "^FCHI", "^KS11"], loader=loader)
+    txt = capsys.readouterr().out
+    assert "POOLED" in txt and "Markets positive" in txt
+    per = out["per_market"]
+    assert set(per.market) == {"S&P 500", "France CAC 40", "Korea KOSPI"}
+    spx = out["trades"][out["trades"].symbol == "S&P 500"]
+    assert (spx.entry_time < pd.Timestamp("2012-01-01", tz="UTC")).all()      # only the years the search never saw
+
+
+def test_strategy_search_shortlist_is_decided_before_2020(monkeypatch, capsys):
+    from tracker import strategy_search as S
+    df = _daily_walk(n=3900, seed=3, drift=0.0003)
+    df.index = pd.bdate_range("2010-01-04", periods=len(df), tz="UTC") + pd.Timedelta(hours=10)
+    monkeypatch.setattr(S, "collect", lambda names, y, c: {"SPX": {"1d": df, "4h": None},
+                                                          "NIFTY50": {"1d": df * 1.0, "4h": None}})
+    S.main(["SPX", "NIFTY50"], families=["rsi2", "donchian"])
+    txt = capsys.readouterr().out
+    assert "SHORTLIST DECIDED BEFORE 2020" in txt and "ROBUST" not in txt

@@ -9,7 +9,7 @@ on:
         description: "Which test to run"
         type: choice
         default: search
-        options: [search, sneaky, candles, early-lab, speed, all, lab, session, early]
+        options: [search, confirm, sneaky, candles, early-lab, speed, all, lab, session, early]
       replay_args:
         description: "Extra options for the replay step, e.g. CHFJPY --show --date 2026-10-05 --days 2"
         type: string
@@ -72,6 +72,12 @@ jobs:
         with:
           path: state/duka-v2
           key: duka-v2-${{ github.run_id }}
+      - name: Live dip-buyer rule on fresh data (never used to choose it)
+        if: inputs.suite == 'confirm'
+        timeout-minutes: 30
+        env:
+          CONFIRM_ARGS: ${{ inputs.replay_args }}
+        run: python -m tracker rsi2-confirm $CONFIRM_ARGS
       - name: Restore research data cache
         if: inputs.suite == 'search'
         uses: actions/cache/restore@v4

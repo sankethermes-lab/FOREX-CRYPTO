@@ -270,6 +270,13 @@ def cmd_dip_buyer(cfg, args):
     dip_main(cfg, send=args.send, any_day=args.any_day, status=args.status)
 
 
+def cmd_rsi2_confirm(cfg, args):
+    """The live dip-buyer rule, frozen, on data that played no part in choosing it."""
+    from .rsi2_confirm import main as confirm_main
+
+    confirm_main(args.tickers or None)
+
+
 def cmd_mt5_report(cfg, args):
     """Win rate, profit factor, drawdown and 'is it luck?' for the MT5 account's closed trades."""
     from datetime import datetime, timedelta, timezone
@@ -446,6 +453,8 @@ def main(argv=None):
     db.add_argument("--send", action="store_true", help="send the alerts to Telegram")
     db.add_argument("--any-day", action="store_true", help="report on the latest close even if not today")
     db.add_argument("--status", action="store_true", help="always send a status line (markets, RSI, positions)")
+    rc = sub.add_parser("rsi2-confirm", help="the live dip-buyer rule on fresh data (never used to choose it)")
+    rc.add_argument("tickers", nargs="*", help="Yahoo tickers from the panel (default: all)")
     ss2 = sub.add_parser("strategy-search", help="walk-forward search for a strategy that holds up out of sample")
     ss2.add_argument("symbols", nargs="*", help="e.g. US500 EURUSD XAUUSD BTCUSD (default: all)")
     ss2.add_argument("--start-year", type=int, default=2012)
@@ -484,7 +493,7 @@ def main(argv=None):
     cfg = load_config(args.config)
     {"alerts": cmd_alerts, "research": cmd_research, "replay": cmd_replay, "telegram-chat-id": cmd_telegram_chat_id,
      "telegram-test": cmd_telegram_test, "scan": cmd_scan, "watch": cmd_watch, "status": cmd_status, "backtest": cmd_backtest,
-     "backtest-all": cmd_backtest_all, "session-test": cmd_session_test, "lab": cmd_lab, "early-lab": cmd_early_lab, "speed-test": cmd_speed_test, "candle-test": cmd_candle_test, "sneaky-pivot": cmd_sneaky_pivot, "strategy-search": cmd_strategy_search, "dip-buyer": cmd_dip_buyer,
+     "backtest-all": cmd_backtest_all, "session-test": cmd_session_test, "lab": cmd_lab, "early-lab": cmd_early_lab, "speed-test": cmd_speed_test, "candle-test": cmd_candle_test, "sneaky-pivot": cmd_sneaky_pivot, "strategy-search": cmd_strategy_search, "dip-buyer": cmd_dip_buyer, "rsi2-confirm": cmd_rsi2_confirm,
      "mt5-report": cmd_mt5_report, "mt5-check": cmd_mt5_check}[args.cmd](cfg, args)
 
 

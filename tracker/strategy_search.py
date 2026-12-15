@@ -15,13 +15,18 @@ next bar's open so a person has time to act on an alert):
 
 Honesty rules:
   * parameters are chosen ONLY on 2012-2019 ("in sample"); 2020 onwards is judged untouched
+  * the SHORTLIST of what to trade is decided before 2020 too (fit 2012-2017, validate 2018-2019);
+    its 2020+ results are then printed for every shortlisted row, unfiltered
   * every trade pays the spread and overnight financing (swap) for each night held
-  * R = result / risk (stop distance; 2 x ATR where a rule has no stop)
+  * R = result / risk (stop distance; 2 x ATR where a rule has no stop, 3 x ATR for rsi2).
+    For rules without a stop, 1R is a sizing unit, NOT a maximum loss (gaps can lose more).
   * luck is judged on MONTHLY portfolio results (trades on the same days are not independent)
+  * India is long only (an Indian resident cannot hold a cheap overnight index short)
 """
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,6 +34,10 @@ import numpy as np
 import pandas as pd
 
 OOS_START = pd.Timestamp("2020-01-01", tz="UTC")
+VAL_START = pd.Timestamp("2018-01-01", tz="UTC")     # 2018-2019: validation for the pre-2020 shortlist
+MIN_RISK_ATR = 0.2          # a stop closer than 0.2 ATR to the fill (e.g. after a gap) -> trade skipped
+# families whose rules were picked with data that overlaps the 2020+ test (not an untouched test)
+CONTAMINATED = {"outside3": "pattern chosen in an earlier candle test that used 2018-2026 data"}
 
 # name: (source, ticker, group, spread (price units, or fraction of price for crypto), financing per year)
 MARKETS = {
@@ -55,7 +64,7 @@ MARKETS = {
     # Cost: ~0.05% per round trip (brokerage, STT, slippage), no overnight financing on an ETF.
     "NIFTY50": ("yf", "^NSEI", "india", 0.0005, 0.0), "BANKNIFTY": ("yf", "^NSEBANK", "india", 0.0005, 0.0),
 }
-PCT_SPREAD = ("crypto", "india", "us_cash")      # groups whose spread is a fraction of price
+PCT_SPREAD = ("crypto", "india", "us_cash", "confirm")   # groups whose spread is a fraction of price
 
 
 # ------------------------------------------------------------------------ data ---------------
@@ -80,14 +89,23 @@ def _hd_hourly(pair: str, year: int, month: int | None, cache: Path) -> pd.DataF
 def load_hourly(name: str, start_year: int, cache: Path) -> pd.DataFrame:
     pair = MARKETS[name][1]
     now = pd.Timestamp.now(tz="UTC")
+    last = now - pd.DateOffset(months=1)
     parts = []
     for y in range(start_year, now.year + 1):
         periods = [None] if y < now.year else list(range(1, now.month + 1))
         for m in periods:
-            try:
-                parts.append(_hd_hourly(pair, y, m, cache))
-            except Exception as err:  # noqa: BLE001 — e.g. a month not published yet
-                print(f"  {name} {y}{'' if m is None else f'-{m:02d}'}: {err}", flush=True)
+            for attempt in (1, 2):
+                try:
+                    parts.append(_hd_hourly(pair, y, m, cache))
+                    break
+                except Exception as err:
+                    recent = m is not None and (y, m) >= (last.year, last.month)
+                    print(f"  {name} {y}{'' if m is None else f'-{m:02d}'}: {err}", flush=True)
+                    if recent:                       # a month not published yet: fine
+                        break
+                    if attempt == 2:                 # a hole in the past would be booked across: refuse
+                        raise RuntimeError(f"{name}: {y}{'' if m is None else f'-{m:02d}'} failed twice") from err
+                    time.sleep(5)
             time.sleep(0.5)
     if not parts:
         return pd.DataFrame(columns=["open", "high", "low", "close"])
@@ -108,7 +126,18 @@ def daily_from_hourly(h1: pd.DataFrame) -> pd.DataFrame:
 
 
 def four_hour(h1: pd.DataFrame) -> pd.DataFrame:
-    return h1.resample("4h").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+    """4-hour bars on the broker clock (New York 17:00 = 00:00), like the MT5 chart; stubs (< 3 hours) dropped."""
+    if h1.empty:
+        return h1
+    srv = (h1.index.tz_convert("America/New_York") + pd.Timedelta(hours=7)).tz_localize(None)
+    g = h1.set_axis(srv).resample("4h")
+    d = g.agg({"open": "first", "high": "max", "low": "min", "close": "last"})
+    d["n"] = g.close.count()
+    d = d[d.n >= 3].drop(columns="n").dropna()
+    lab = (d.index - pd.Timedelta(hours=7)).tz_localize("America/New_York", ambiguous="NaT",
+                                                          nonexistent="shift_forward")
+    d.index = lab.tz_convert("UTC")
+    return d[d.index.notna()]
 
 
 def load_yahoo_daily(ticker: str) -> pd.DataFrame:
@@ -160,6 +189,19 @@ def rsi(c, n=2):
 
 
 # ------------------------------------------------------------------------ simulation ---------
+_LONG_ONLY = [False]
+
+
+@contextmanager
+def long_only(on: bool = True):
+    """Inside this block every short signal is ignored (e.g. Indian residents: no cheap overnight shorts)."""
+    old, _LONG_ONLY[0] = _LONG_ONLY[0], on
+    try:
+        yield
+    finally:
+        _LONG_ONLY[0] = old
+
+
 @dataclass
 class Pos:
     side: int
@@ -210,6 +252,12 @@ def run(df: pd.DataFrame, signal_fn, exit_fn=None, state: dict | None = None) ->
     n = len(df)
     pos: Pos | None = None
     pending = None
+    if _LONG_ONLY[0]:
+        raw_fn = signal_fn
+
+        def signal_fn(i):
+            s = raw_fn(i)
+            return s if s and s["side"] > 0 else None
     for i in range(n):
         if pos is None and pending is not None:                 # fill the entry at this bar's open
             sig, pending = pending, None
@@ -218,7 +266,8 @@ def run(df: pd.DataFrame, signal_fn, exit_fn=None, state: dict | None = None) ->
             risk = abs(entry - stop) if stop is not None else sig["risk"]
             if stop is not None and (stop - entry) * sig["side"] >= 0:
                 stop = None if sig.get("drop_bad_stop") else stop
-            if risk > 0 and (stop is None or (entry - stop) * sig["side"] > 0):
+            too_close = stop is not None and sig.get("atr") and risk < MIN_RISK_ATR * sig["atr"]
+            if risk > 0 and not too_close and (stop is None or (entry - stop) * sig["side"] > 0):
                 tgt = sig.get("target_r")
                 target = entry + sig["side"] * tgt * risk if tgt else sig.get("target")
                 pos = Pos(sig["side"], i, entry, stop, target, risk, sig.get("max_bars", 10 ** 9))
@@ -257,9 +306,9 @@ def s_donchian(df, n=20, sides="both"):
         if np.isnan(hi[i]) or np.isnan(a[i]):
             return None
         if c[i] > hi[i]:
-            return {"side": 1, "stop": c[i] - 2 * a[i]}
+            return {"side": 1, "stop": c[i] - 2 * a[i], "atr": a[i]}
         if sides == "both" and c[i] < lo[i]:
-            return {"side": -1, "stop": c[i] + 2 * a[i]}
+            return {"side": -1, "stop": c[i] + 2 * a[i], "atr": a[i]}
         return None
 
     def ex(p, i):
@@ -267,16 +316,18 @@ def s_donchian(df, n=20, sides="both"):
     return run(df, sig, ex)
 
 
-def s_rsi2(df, thr=10, stop_atr=None, state=None):
+def s_rsi2(df, thr=10, stop_atr=None, state=None, lo=None):
+    """``lo`` (control only): require RSI(2) >= lo too, e.g. 40-60 = an ordinary day, no dip."""
     o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))  # noqa: RUF059
     a, s200, s5, r = atr(h, l, c), sma(c, 200), sma(c, 5), rsi(c, 2)
 
     def sig(i):
         if np.isnan(s200[i]) or np.isnan(a[i]):
             return None
-        if c[i] > s200[i] and r[i] < thr:
-            return {"side": 1, "stop": (c[i] - stop_atr * a[i]) if stop_atr else None, "risk": 2 * a[i],
-                    "max_bars": 10}
+        if c[i] > s200[i] and r[i] < thr and (lo is None or r[i] >= lo):
+            # same risk unit (3 ATR) with or without a stop, so the variants' R are comparable
+            return {"side": 1, "stop": (c[i] - stop_atr * a[i]) if stop_atr else None, "risk": 3 * a[i],
+                    "max_bars": 10, "atr": a[i]}
         return None
     if state is not None:
         state.update(rsi2=r, sma5=s5, sma200=s200, atr=a)
@@ -349,9 +400,11 @@ def s_pullback(df, target_r=2.0):
         up = c[i] > s200[i] and e50[i] > s200[i]
         dn = c[i] < s200[i] and e50[i] < s200[i]
         if up and l[i - 3:i + 1].min() <= e20[i] and c[i] > h[i - 1]:
-            return {"side": 1, "stop": l[i - 4:i + 1].min() - 0.25 * a[i], "target_r": target_r, "max_bars": 20}
+            return {"side": 1, "stop": l[i - 4:i + 1].min() - 0.25 * a[i], "target_r": target_r, "max_bars": 20,
+                    "atr": a[i]}
         if dn and h[i - 3:i + 1].max() >= e20[i] and c[i] < l[i - 1]:
-            return {"side": -1, "stop": h[i - 4:i + 1].max() + 0.25 * a[i], "target_r": target_r, "max_bars": 20}
+            return {"side": -1, "stop": h[i - 4:i + 1].max() + 0.25 * a[i], "target_r": target_r, "max_bars": 20,
+                    "atr": a[i]}
         return None
     return run(df, sig)
 
@@ -370,9 +423,9 @@ def s_outside3(df, target_r=2.0):
         bear = (c[b1] > o[b1] and c[b2] < o[b2] and c[b2] <= o[b1] and o[b2] >= c[b1] and c[i] < o[i] and c[i] < c[b2])
         lo, hi = l[b1:i + 1].min(), h[b1:i + 1].max()
         if bull and e21[i] > e50[i] and (lo <= lo20[i] or lo <= e21[i] + 0.25 * a[i]):
-            return {"side": 1, "stop": lo - 0.1 * a[i], "target_r": target_r, "max_bars": 20}
+            return {"side": 1, "stop": lo - 0.1 * a[i], "target_r": target_r, "max_bars": 20, "atr": a[i]}
         if bear and e21[i] < e50[i] and (hi >= hi20[i] or hi >= e21[i] - 0.25 * a[i]):
-            return {"side": -1, "stop": hi + 0.1 * a[i], "target_r": target_r, "max_bars": 20}
+            return {"side": -1, "stop": hi + 0.1 * a[i], "target_r": target_r, "max_bars": 20, "atr": a[i]}
         return None
     return run(df, sig)
 
@@ -388,7 +441,7 @@ def s_fade(df, k=2.0, hold=1):
         if abs(body) > k * a[i - 1]:
             s = -1 if body > 0 else 1
             stop = (h[i] + 0.25 * a[i]) if s < 0 else (l[i] - 0.25 * a[i])
-            return {"side": s, "stop": stop, "max_bars": hold}
+            return {"side": s, "stop": stop, "max_bars": hold, "atr": a[i]}
         return None
     return run(df, sig)
 
@@ -420,36 +473,73 @@ def with_costs(tr: list[dict], name: str) -> pd.DataFrame:
     cost = sp + fin / 365 * nights * t.entry
     t["gross_r"] = (t.exit - t.entry) * t.side / t.risk
     t["r"] = t.gross_r - cost / t.risk
+    t["pct"] = ((t.exit - t.entry) * t.side - cost) / t.entry * 100        # % of position value, scale-free
     t["nights"] = nights
     t["symbol"], t["group"] = name, group
     return t
 
 
-def monthly_t(t: pd.DataFrame) -> tuple[float, float]:
-    """Portfolio view: sum of R per calendar month (empty months = 0); t-stat and yearly Sharpe."""
+def _naive(ts):
+    ts = pd.Timestamp(ts)
+    return ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo else ts
+
+
+def monthly_t(t: pd.DataFrame, start=None, end=None) -> tuple[float, float]:
+    """Portfolio view: sum of R per calendar month (empty months = 0) over the evaluation window
+    (start..end, else the span of the trades); t-stat and yearly Sharpe."""
     if t.empty:
         return np.nan, np.nan
-    m = t.groupby(t.exit_time.dt.tz_localize(None).dt.to_period("M")).r.sum()
-    full = pd.period_range(m.index.min(), m.index.max(), freq="M")
+    m = t.groupby(t.exit_time.dt.tz_convert("UTC").dt.tz_localize(None).dt.to_period("M")).r.sum()
+    a = _naive(start).to_period("M") if start is not None else m.index.min()
+    b = _naive(end).to_period("M") if end is not None else m.index.max()
+    full = pd.period_range(min(a, m.index.min()), max(b, m.index.max()), freq="M")
     m = m.reindex(full, fill_value=0.0)
     if len(m) < 6 or m.std() == 0:
         return np.nan, np.nan
     return round(m.mean() / m.std() * np.sqrt(len(m)), 2), round(m.mean() / m.std() * np.sqrt(12), 2)
 
 
-def stats(t: pd.DataFrame) -> dict:
+def stats(t: pd.DataFrame, start=None, end=None) -> dict:
+    """Trade statistics. Rates (per_yr, R_per_yr, yrs_pos, t_month) use the evaluation window
+    start..end when given (years without a trade count as not positive), else the trades' span."""
     if t.empty:
         return {"n": 0}
-    years = max(1.0, (t.exit_time.max() - t.entry_time.min()).days / 365.25)
-    mt, sharpe = monthly_t(t)
+    if start is not None and end is not None:
+        years = max(0.5, (pd.Timestamp(end) - pd.Timestamp(start)).days / 365.25)
+        yr_range = range(pd.Timestamp(start).year, pd.Timestamp(end).year + 1)
+    else:
+        years = max(1.0, (t.exit_time.max() - t.entry_time.min()).days / 365.25)
+        yr_range = None
+    mt, sharpe = monthly_t(t, start, end)
     by_sym = t.groupby("symbol").r.sum()
     by_year = t.groupby(t.exit_time.dt.year).r.sum()
+    if yr_range is not None:
+        by_year = by_year.reindex(sorted(set(yr_range) | set(by_year.index)), fill_value=0.0)
     eq = pd.Series(np.r_[0.0, t.sort_values("exit_time").r.cumsum().to_numpy()])
-    return {"n": len(t), "per_yr": round(len(t) / years, 1), "win_%": round(100 * (t.r > 0).mean(), 1),
-            "avg_R": round(t.r.mean(), 3), "gross_R": round(t.gross_r.mean(), 3), "t_month": mt, "sharpe": sharpe,
-            "R_per_yr": round(t.r.sum() / years, 1), "max_dd_R": round((eq.cummax() - eq).max(), 1),
-            "mkts_pos_%": round(100 * (by_sym > 0).mean()), "yrs_pos": f"{(by_year > 0).sum()}/{len(by_year)}",
-            "avg_nights": round(t.nights.mean(), 1)}
+    out = {"n": len(t), "per_yr": round(len(t) / years, 1), "win_%": round(100 * (t.r > 0).mean(), 1),
+           "avg_R": round(t.r.mean(), 3), "gross_R": round(t.gross_r.mean(), 3), "t_month": mt, "sharpe": sharpe,
+           "R_per_yr": round(t.r.sum() / years, 1), "max_dd_R": round((eq.cummax() - eq).max(), 1),
+           "mkts_pos_%": round(100 * (by_sym > 0).mean()), "yrs_pos": f"{(by_year > 0).sum()}/{len(by_year)}",
+           "avg_nights": round(t.nights.mean(), 1)}
+    if "pct" in t:
+        out["avg_%"] = round(t.pct.mean(), 3)
+    if "group" in t and (t.group == "crypto").all():
+        # Indian resident: 30% on every winning trade, losses cannot be set off (Sec. 115BBH)
+        out["avg_R_tax30"] = round((t.r - 0.30 * t.r.clip(lower=0)).mean(), 3)
+    return out
+
+
+def after_last_hole(d: pd.DataFrame, name: str = "", max_gap_days: int = 10) -> pd.DataFrame:
+    """Keep only the data after the last hole longer than ``max_gap_days`` (a missing download):
+    a trade must never be booked across missing weeks."""
+    if len(d) < 2:
+        return d
+    gaps = np.flatnonzero((d.index[1:] - d.index[:-1]) > pd.Timedelta(days=max_gap_days))
+    if not len(gaps):
+        return d
+    cut = gaps[-1] + 1
+    print(f"  {name}: {len(gaps)} data hole(s); using {d.index[cut]:%Y-%m-%d} onwards only", flush=True)
+    return d.iloc[cut:]
 
 
 def collect(names: list[str], start_year: int, cache: Path) -> dict:
@@ -473,6 +563,10 @@ def collect(names: list[str], start_year: int, cache: Path) -> dict:
         d = data[name]["1d"]
         if len(d) > 1 and (d.index[1:] - d.index[:-1]).median() > pd.Timedelta(days=5):
             raise RuntimeError(f"{name}: data is not daily")
+        d = after_last_hole(d, name)
+        data[name]["1d"] = d
+        if data[name]["4h"] is not None:
+            data[name]["4h"] = data[name]["4h"][data[name]["4h"].index >= d.index[0] - pd.Timedelta(days=1)]
         print(f"{name}: {len(d)} days {d.index.min():%Y-%m-%d} .. {d.index.max():%Y-%m-%d} ({time.time() - t0:.0f}s)",
               flush=True)
     return data
@@ -485,7 +579,19 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
     if not data:
         print("No data loaded.")
         return pd.DataFrame()
-    rows, best_rows, keep = [], [], []
+    first = {name: d["1d"].index[0] for name, d in data.items()}
+    now = max(d["1d"].index[-1] for d in data.values())
+    y0 = pd.Timestamp(f"{start_year}-01-01", tz="UTC")
+
+    def win(g, a, b, part=None):
+        """Evaluation window for the symbols in g: from the later of ``a`` and their earliest data
+        (earlier still if ``part`` has trades before that, e.g. Yahoo history before --start-year)."""
+        s0 = max(a, min(first[x] for x in g.symbol.unique()))
+        if part is not None and len(part):
+            s0 = min(s0, part.entry_time.min())
+        return s0, b
+
+    rows, best_rows, short_rows, keep = [], [], [], []
     for fam, (fn, tf, grid) in FAMILIES.items():
         if families and fam not in families:
             continue
@@ -497,7 +603,8 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
                     continue
                 if d[tf] is None:
                     continue
-                parts.append(with_costs(fn(d[tf], **params), name))
+                with long_only(MARKETS[name][2] == "india"):
+                    parts.append(with_costs(fn(d[tf], **params), name))
             t = pd.concat([p for p in parts if not p.empty], ignore_index=True) if parts else pd.DataFrame()
             if t.empty:
                 continue
@@ -506,8 +613,9 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
             for grp, g in [("ALL", t)] + list(t.groupby("group")):
                 ins, oos = g[g.entry_time < OOS_START], g[g.entry_time >= OOS_START]
                 rows.append({"family": fam, "params": str(params), "group": grp,
-                             **{f"IS_{a}": b for a, b in stats(ins).items() if a in ("n", "avg_R", "t_month")},
-                             **{f"OOS_{a}": b for a, b in stats(oos).items()}})
+                             **{f"IS_{a}": b for a, b in stats(ins, *win(g, y0, OOS_START, ins)).items()
+                                if a in ("n", "avg_R", "t_month")},
+                             **{f"OOS_{a}": b for a, b in stats(oos, *win(g, OOS_START, now)).items()}})
         # choose the parameters per group on IN-SAMPLE data only, then report out of sample
         groups = sorted({g for t in per_param.values() for g in t.group.unique()})
         for grp in groups + ["ALL"]:
@@ -522,11 +630,32 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
             t = per_param[best_k]
             g = t if grp == "ALL" else t[t.group == grp]
             ins, oos = g[g.entry_time < OOS_START], g[g.entry_time >= OOS_START]
-            so = stats(oos)
+            so = stats(oos, *win(g, OOS_START, now))
             best_rows.append({"family": fam, "group": grp, "chosen": str(grid[best_k]), "IS_n": len(ins),
                               "IS_avg_R": round(ins.r.mean(), 3), **{f"OOS_{a}": b for a, b in so.items()}})
             if grp != "ALL":
                 keep.append(oos)
+        # the SHORTLIST is decided before 2020 as well: parameters fitted on start..2017, the row
+        # kept only if those parameters were also positive on 2018-2019 (validation)
+        for grp in groups:
+            fit_k, fit_v = None, -np.inf
+            for k, t in per_param.items():
+                g = t[t.group == grp]
+                fit = g[g.entry_time < VAL_START]
+                if len(fit) >= 20 and fit.r.mean() > fit_v:
+                    fit_k, fit_v = k, fit.r.mean()
+            if fit_k is None:
+                continue
+            g = per_param[fit_k][per_param[fit_k].group == grp]
+            fit = g[g.entry_time < VAL_START]
+            val = g[(g.entry_time >= VAL_START) & (g.entry_time < OOS_START)]
+            oos = g[g.entry_time >= OOS_START]
+            short_rows.append({"family": fam, "group": grp, "chosen": str(grid[fit_k]),
+                               "FIT_n": len(fit), "FIT_avg_R": round(fit.r.mean(), 3),
+                               "VAL_n": len(val), "VAL_avg_R": round(val.r.mean(), 3) if len(val) else np.nan,
+                               "shortlisted": bool(fit.r.mean() > 0 and len(val) >= 5 and val.r.mean() > 0),
+                               "note": CONTAMINATED.get(fam, ""),
+                               **{f"OOS_{a}": b for a, b in stats(oos, *win(g, OOS_START, now)).items()}})
     res = pd.DataFrame(rows)
     best = pd.DataFrame(best_rows)
     if best.empty:
@@ -537,11 +666,26 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
     pd.set_option("display.max_columns", 40)
     print("\nEVERY FAMILY x PARAMETERS x GROUP (IS = 2012-2019, OOS = 2020 onwards; R after spread + swap)\n")
     print(res.to_string(index=False))
-    print("\nPARAMETERS CHOSEN ON 2012-2019 ONLY -> HOW THEY DID FROM 2020 (the honest test)\n")
+    print("\nPARAMETERS CHOSEN ON 2012-2019 ONLY -> HOW THEY DID FROM 2020 (every row; R scales differ between\n"
+          "families with different stops, so compare avg_% across families)\n")
     print(best.sort_values("OOS_avg_R", ascending=False).to_string(index=False))
-    robust = best[(best.group != "ALL") & (best.OOS_avg_R > 0) & (best.IS_avg_R > 0) & (best.OOS_t_month >= 2)]
-    print("\nROBUST: positive before AND after 2020, monthly t >= 2 out of sample:")
-    print(robust.to_string(index=False) if not robust.empty else "  none")
+    short = pd.DataFrame(short_rows)
+    if not short.empty:
+        from statistics import NormalDist
+
+        picked = short[short.shortlisted]
+        k_all, k_sel = len(short), max(1, len(picked))
+        t_sel = NormalDist().inv_cdf(1 - 0.05 / (2 * k_sel))
+        print(f"\nSHORTLIST DECIDED BEFORE 2020 (fit {start_year}-2017, validated 2018-2019; {len(picked)} of "
+              f"{k_all} family x group rows kept).\nTheir 2020+ results, EVERY shortlisted row, no filtering on 2020+. "
+              f"With {k_sel} rows tested, a monthly t above {t_sel:.2f} is needed for 5% family-wise confidence.\n")
+        print(picked.drop(columns="shortlisted").sort_values("OOS_t_month", ascending=False).to_string(index=False)
+              if not picked.empty else "  none")
+        passed = picked[picked.OOS_t_month >= t_sel]
+        print(f"\nPASSED (2020+ monthly t >= {t_sel:.2f}): "
+              + (", ".join(f"{r.family}/{r.group}" for r in passed.itertuples()) or "none"))
+        if (picked.note != "").any():
+            print("NOTE: rows with a note were chosen using data that overlaps 2020+ — not an untouched test.")
     keep = [k for k in keep if not k.empty]
     if dump and keep:
         allo = pd.concat(keep, ignore_index=True)
