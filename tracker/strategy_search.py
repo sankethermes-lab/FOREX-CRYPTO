@@ -48,11 +48,14 @@ MARKETS = {
     # NEVER used in the search: a fresh, out-of-market confirmation set (group "index_new")
     "FRA40": ("hd", "FRXEUR", "index_new", 1.0, 0.06), "EU50": ("hd", "ETXEUR", "index_new", 1.5, 0.06),
     "AUS200": ("hd", "AUXAUD", "index_new", 1.5, 0.06), "HK50": ("hd", "HKXHKD", "index_new", 8.0, 0.06),
+    # The cash indices the live alerts read (official closes, no futures rolls; history from 1985).
+    # Cost modelled as a CFD: ~1 point spread on the S&P, ~2 on the Nasdaq, 7%/yr financing.
+    "SPX": ("yf", "^GSPC", "us_cash", 0.00015, 0.07), "NDX": ("yf", "^NDX", "us_cash", 0.0001, 0.07),
     # Indian indices (legal for Indian residents via NSE: index ETFs, futures/options). Daily only.
     # Cost: ~0.05% per round trip (brokerage, STT, slippage), no overnight financing on an ETF.
     "NIFTY50": ("yf", "^NSEI", "india", 0.0005, 0.0), "BANKNIFTY": ("yf", "^NSEBANK", "india", 0.0005, 0.0),
 }
-PCT_SPREAD = ("crypto", "india")      # groups whose spread is a fraction of price
+PCT_SPREAD = ("crypto", "india", "us_cash")      # groups whose spread is a fraction of price
 
 
 # ------------------------------------------------------------------------ data ---------------
@@ -112,7 +115,7 @@ def load_yahoo_daily(ticker: str) -> pd.DataFrame:
     import requests
 
     r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
-                     params={"interval": "1d", "period1": 1104537600,                  # 2005-01-01; range=max
+                     params={"interval": "1d", "period1": 473385600,                   # 1985-01-01; range=max
                              "period2": int(time.time())},                              # silently goes monthly
                      headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
     r.raise_for_status()
@@ -465,7 +468,7 @@ def collect(names: list[str], start_year: int, cache: Path) -> dict:
 
 def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "state/research",
          dump: bool = False, families: list[str] | None = None) -> pd.DataFrame:
-    names = names or [n for n, m in MARKETS.items() if m[2] not in ("index_new",)]
+    names = names or [n for n, m in MARKETS.items() if m[2] not in ("index_new", "us_cash")]
     data = collect(names, start_year, Path(cache))
     if not data:
         print("No data loaded.")
