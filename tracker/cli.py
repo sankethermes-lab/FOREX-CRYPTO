@@ -260,7 +260,7 @@ def cmd_strategy_search(cfg, args):
     """Walk-forward search across classic strategy families (choose on 2012-2019, judge on 2020+)."""
     from .strategy_search import main as search_main
 
-    search_main(args.symbols or None, args.start_year, args.cache, args.dump)
+    search_main(args.symbols or None, args.start_year, args.cache, args.dump, args.families or None)
 
 
 def cmd_mt5_report(cfg, args):
@@ -440,6 +440,7 @@ def main(argv=None):
     ss2.add_argument("--start-year", type=int, default=2012)
     ss2.add_argument("--cache", default="state/research")
     ss2.add_argument("--dump", action="store_true", help="also print every out-of-sample trade as CSV")
+    ss2.add_argument("--families", nargs="*", help="only these families, e.g. rsi2 tom")
     sp2 = sub.add_parser("sneaky-pivot", help="backtest The Sneaky Pivot (previous-day high/low sweep at the open)")
     sp2.add_argument("symbols", nargs="*", help="e.g. US500 NAS100 EURUSD (default: all)")
     sp2.add_argument("--start", default="2023-12-01")

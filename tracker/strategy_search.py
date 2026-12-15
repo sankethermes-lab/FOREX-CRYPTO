@@ -45,6 +45,9 @@ MARKETS = {
     "BTCUSD": ("bn", "BTCUSDT", "crypto", 0.0006, 0.15), "ETHUSD": ("bn", "ETHUSDT", "crypto", 0.0008, 0.15),
     "BNBUSD": ("bn", "BNBUSDT", "crypto", 0.001, 0.15), "XRPUSD": ("bn", "XRPUSDT", "crypto", 0.001, 0.15),
     "ADAUSD": ("bn", "ADAUSDT", "crypto", 0.001, 0.15), "LTCUSD": ("bn", "LTCUSDT", "crypto", 0.001, 0.15),
+    # NEVER used in the search: a fresh, out-of-market confirmation set (group "index_new")
+    "FRA40": ("hd", "FRXEUR", "index_new", 1.0, 0.06), "EU50": ("hd", "ETXEUR", "index_new", 1.5, 0.06),
+    "AUS200": ("hd", "AUXAUD", "index_new", 1.5, 0.06), "HK50": ("hd", "HKXHKD", "index_new", 8.0, 0.06),
     # Indian indices (legal for Indian residents via NSE: index ETFs, futures/options). Daily only.
     # Cost: ~0.05% per round trip (brokerage, STT, slippage), no overnight financing on an ETF.
     "NIFTY50": ("yf", "^NSEI", "india", 0.0005, 0.0), "BANKNIFTY": ("yf", "^NSEBANK", "india", 0.0005, 0.0),
@@ -62,8 +65,12 @@ def _hd_hourly(pair: str, year: int, month: int | None, cache: Path) -> pd.DataF
         return pd.read_pickle(f)
     m1 = fetch_period(pair, year, month)
     h1 = m1.resample("1h").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    h1.to_pickle(f)
+    now = pd.Timestamp.now(tz="UTC")
+    fresh = month is not None and (year, month) >= ((now - pd.DateOffset(months=1)).year,
+                                                    (now - pd.DateOffset(months=1)).month)
+    if not fresh:                                         # a recent month may still be incomplete: don't cache it
+        f.parent.mkdir(parents=True, exist_ok=True)
+        h1.to_pickle(f)
     return h1
 
 
@@ -422,7 +429,7 @@ def stats(t: pd.DataFrame) -> dict:
     mt, sharpe = monthly_t(t)
     by_sym = t.groupby("symbol").r.sum()
     by_year = t.groupby(t.exit_time.dt.year).r.sum()
-    eq = t.sort_values("exit_time").r.cumsum()
+    eq = pd.Series(np.r_[0.0, t.sort_values("exit_time").r.cumsum().to_numpy()])
     return {"n": len(t), "per_yr": round(len(t) / years, 1), "win_%": round(100 * (t.r > 0).mean(), 1),
             "avg_R": round(t.r.mean(), 3), "gross_R": round(t.gross_r.mean(), 3), "t_month": mt, "sharpe": sharpe,
             "R_per_yr": round(t.r.sum() / years, 1), "max_dd_R": round((eq.cummax() - eq).max(), 1),
@@ -457,11 +464,16 @@ def collect(names: list[str], start_year: int, cache: Path) -> dict:
 
 
 def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "state/research",
-         dump: bool = False) -> pd.DataFrame:
-    names = names or list(MARKETS)
+         dump: bool = False, families: list[str] | None = None) -> pd.DataFrame:
+    names = names or [n for n, m in MARKETS.items() if m[2] not in ("index_new",)]
     data = collect(names, start_year, Path(cache))
+    if not data:
+        print("No data loaded.")
+        return pd.DataFrame()
     rows, best_rows, keep = [], [], []
     for fam, (fn, tf, grid) in FAMILIES.items():
+        if families and fam not in families:
+            continue
         per_param = {}
         for k, params in enumerate(grid):
             parts = []
@@ -502,6 +514,9 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
                 keep.append(oos)
     res = pd.DataFrame(rows)
     best = pd.DataFrame(best_rows)
+    if best.empty:
+        print(res.to_string(index=False) if not res.empty else "No trades.")
+        return best
     pd.set_option("display.width", 300)
     pd.set_option("display.max_rows", 500)
     pd.set_option("display.max_columns", 40)
