@@ -1443,3 +1443,91 @@ def test_turn_of_month_uses_the_calendar():
         assert e == month.index[-1]                            # bought on the month's last trading day
         nxt = df[df.index > e]
         assert t["exit_time"] == nxt.index[3]                  # out at the open after the 3rd new-month day
+
+
+def _index_series(n=400, seed=11):
+    """A rising index (above its 200-day average) with daily bars stamped like load_yahoo_daily."""
+    rng = np.random.default_rng(seed)
+    days = pd.bdate_range("2025-01-01", periods=n)
+    idx = pd.DatetimeIndex(days).tz_localize("UTC") + pd.Timedelta(hours=10)
+    c = 5000 * np.exp(np.cumsum(rng.normal(0.0008, 0.008, n)))
+    o = np.r_[c[0], c[:-1]]
+    return pd.DataFrame({"open": o, "high": np.maximum(o, c) * 1.003, "low": np.minimum(o, c) * 0.997,
+                         "close": c}, index=idx)
+
+
+def _with_dip(df, k=3, size=0.012):
+    """Make the last k closes fall hard (RSI(2) collapses) while staying above the 200-day average."""
+    df = df.copy()
+    for j in range(k, 0, -1):
+        prev = df.close.iloc[-j - 1]
+        new = prev * (1 - size)
+        df.iloc[-j, df.columns.get_loc("open")] = prev
+        df.iloc[-j, df.columns.get_loc("close")] = new
+        df.iloc[-j, df.columns.get_loc("high")] = prev * 1.001
+        df.iloc[-j, df.columns.get_loc("low")] = new * 0.999
+    return df
+
+
+def test_dip_buyer_buy_alert_with_lot_size():
+    from tracker import dip_buyer as D
+    df = _with_dip(_index_series())
+    now = df.index[-1].normalize() + pd.Timedelta(hours=22)                 # after the US close that day
+    msgs, res = D.scan({"dip_buyer": {"markets": {"US500": {"ticker": "x"}}, "balance": 1100, "risk_pct": 1}},
+                       now=now, loader=lambda t: df)
+    assert res[0]["rsi2"] < 5 and res[0]["close"] > res[0]["sma200"]
+    buy = [m for m in msgs if m.startswith("🟢 BUY US500")]
+    assert len(buy) == 1 and "Stop:" in buy[0] and "lot" in buy[0]
+    stop = res[0]["signal"]["stop"]
+    assert stop == pytest.approx(res[0]["close"] - 3 * res[0]["atr"])
+    lots, risk = D.lot_size(1100, 1, res[0]["close"] - stop, 1.0)
+    assert f"{lots:.2f} lot" in buy[0] and risk <= 11.0 + 1e-9
+
+
+def test_dip_buyer_close_alert_and_holiday_guard():
+    from tracker import dip_buyer as D
+    base = _with_dip(_index_series())
+    # the dip bar's signal is entered next day; then the market bounces above the 5-day average
+    nxt = base.index[-1] + pd.Timedelta(days=1)
+    while nxt.dayofweek >= 5:
+        nxt += pd.Timedelta(days=1)
+    c0 = base.close.iloc[-1]
+    df = pd.concat([base, pd.DataFrame({"open": [c0], "high": [c0 * 1.06], "low": [c0 * 0.999],
+                                        "close": [c0 * 1.055]}, index=[nxt])])
+    cfg = {"dip_buyer": {"markets": {"US500": {"ticker": "x"}}}}
+    msgs, res = D.scan(cfg, now=nxt.normalize() + pd.Timedelta(hours=22), loader=lambda t: df)
+    assert res[0]["open"] is not None and res[0]["exit_next_open"]
+    assert any(m.startswith("⚪ CLOSE US500 BUY") for m in msgs)
+    # a run the next day (holiday, no new bar) must not repeat the alert
+    later = nxt.normalize() + pd.Timedelta(days=1, hours=22)
+    msgs2, _ = D.scan(cfg, now=later, loader=lambda t: df)
+    assert not any("CLOSE" in m or "BUY" in m for m in msgs2)
+
+
+def test_dip_buyer_live_state_matches_the_backtest():
+    """The position the live replay reports as open is exactly the trade the backtest books later."""
+    from tracker.strategy_search import s_rsi2
+    df = _index_series(900, seed=3)
+    full = s_rsi2(df, thr=5, stop_atr=3)
+    checked = 0
+    for k in range(300, len(df) - 12):
+        st = {}
+        s_rsi2(df.iloc[:k], thr=5, stop_atr=3, state=st)
+        if st["open"] is not None:
+            p = st["open"]
+            match = [t for t in full if t["entry_time"] == df.index[p.i_entry]]
+            assert match and match[0]["entry"] == pytest.approx(p.entry)
+            checked += 1
+    assert checked > 0
+
+
+def test_dip_buyer_drops_an_unfinished_day():
+    from tracker import dip_buyer as D
+    df = _index_series(300)
+    day = df.index[-1].tz_convert("America/New_York").date()
+    before_close = pd.Timestamp(f"{day} 15:00", tz="America/New_York").tz_convert("UTC")
+    after_close = pd.Timestamp(f"{day} 16:30", tz="America/New_York").tz_convert("UTC")
+    assert len(D.drop_unfinished(df, before_close)) == len(df) - 1
+    assert len(D.drop_unfinished(df, after_close)) == len(df)
+    assert D.lot_size(1100, 1, 100, 1.0) == (0.11, 11.0)
+    assert D.lot_size(50, 1, 300, 1.0) == (0.0, 3.0)          # can't fit: reports 0.01-lot risk

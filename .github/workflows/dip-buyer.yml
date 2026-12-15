@@ -1,0 +1,35 @@
+# Dip-buyer alerts: runs every weekday after the US close and sends Telegram alerts
+# (BUY / CLOSE / stop hit). No PC needed. Uses the TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
+# repository secrets (Settings -> Secrets and variables -> Actions).
+name: Dip-buyer alerts
+
+on:
+  schedule:
+    - cron: "35 21 * * 1-5"      # 21:35 UTC = 16:35 New York in winter, 17:35 in summer (after the close)
+  workflow_dispatch:
+    inputs:
+      any_day:
+        description: "Report on the latest close even if it is not today (for testing)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  alerts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install pandas numpy requests pyyaml
+      - name: Today's dip-buyer alerts
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ANY_DAY: ${{ github.event_name == 'workflow_dispatch' && inputs.any_day && '--any-day' || '' }}
+        run: python -m tracker dip-buyer --send $ANY_DAY

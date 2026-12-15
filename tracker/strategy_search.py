@@ -200,9 +200,12 @@ class Book:
         return False
 
 
-def run(df: pd.DataFrame, signal_fn, exit_fn=None) -> list[dict]:
+def run(df: pd.DataFrame, signal_fn, exit_fn=None, state: dict | None = None) -> list[dict]:
     """Generic loop. signal_fn(i) -> None or dict(side, stop, target, risk, max_bars) using data <= i.
-    exit_fn(pos, i) -> True to exit at the next open (uses data <= i)."""
+    exit_fn(pos, i) -> True to exit at the next open (uses data <= i).
+    With ``state`` (live alerts), the situation after the LAST bar is reported: an open position,
+    whether it must be closed at the next open, a new entry signal for the next open, and trades
+    that closed on the last bar."""
     b = Book(df)
     n = len(df)
     pos: Pos | None = None
@@ -230,6 +233,13 @@ def run(df: pd.DataFrame, signal_fn, exit_fn=None) -> list[dict]:
             sig = signal_fn(i)
             if sig:
                 pending = sig
+    if state is not None and n:
+        last = n - 1
+        state["open"] = pos
+        state["exit_next_open"] = bool(pos is not None and (last - pos.i_entry + 1 >= pos.max_bars
+                                                             or (exit_fn and exit_fn(pos, last))))
+        state["signal"] = signal_fn(last) if pos is None and pending is None else None
+        state["closed_today"] = [t for t in b.trades if t["exit_time"] == b.t[last]]
     return b.trades
 
 
@@ -257,7 +267,7 @@ def s_donchian(df, n=20, sides="both"):
     return run(df, sig, ex)
 
 
-def s_rsi2(df, thr=10, stop_atr=None):
+def s_rsi2(df, thr=10, stop_atr=None, state=None):
     o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))  # noqa: RUF059
     a, s200, s5, r = atr(h, l, c), sma(c, 200), sma(c, 5), rsi(c, 2)
 
@@ -268,7 +278,9 @@ def s_rsi2(df, thr=10, stop_atr=None):
             return {"side": 1, "stop": (c[i] - stop_atr * a[i]) if stop_atr else None, "risk": 2 * a[i],
                     "max_bars": 10}
         return None
-    return run(df, sig, lambda p, i: c[i] > s5[i])
+    if state is not None:
+        state.update(rsi2=r, sma5=s5, sma200=s200, atr=a)
+    return run(df, sig, lambda p, i: c[i] > s5[i], state)
 
 
 def s_ibs(df, thr=0.2, trend=True):

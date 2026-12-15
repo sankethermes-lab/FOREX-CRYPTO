@@ -263,6 +263,13 @@ def cmd_strategy_search(cfg, args):
     search_main(args.symbols or None, args.start_year, args.cache, args.dump, args.families or None)
 
 
+def cmd_dip_buyer(cfg, args):
+    """Daily dip-buyer alerts (RSI(2) on the S&P 500 / Nasdaq 100) — the strategy that passed every test."""
+    from .dip_buyer import main as dip_main
+
+    dip_main(cfg, send=args.send, any_day=args.any_day)
+
+
 def cmd_mt5_report(cfg, args):
     """Win rate, profit factor, drawdown and 'is it luck?' for the MT5 account's closed trades."""
     from datetime import datetime, timedelta, timezone
@@ -435,6 +442,9 @@ def main(argv=None):
     sp.add_argument("--crypto-days", type=int, default=60)
     sub.add_parser("mt5-check", help="pre-flight check of MT5 auto-trading (never places an order)")
     sub.add_parser("candle-test", help="test every candlestick pattern from the books and rank them")
+    db = sub.add_parser("dip-buyer", help="today's dip-buyer alerts (run after the US close)")
+    db.add_argument("--send", action="store_true", help="send the alerts to Telegram")
+    db.add_argument("--any-day", action="store_true", help="report on the latest close even if not today")
     ss2 = sub.add_parser("strategy-search", help="walk-forward search for a strategy that holds up out of sample")
     ss2.add_argument("symbols", nargs="*", help="e.g. US500 EURUSD XAUUSD BTCUSD (default: all)")
     ss2.add_argument("--start-year", type=int, default=2012)
@@ -473,7 +483,7 @@ def main(argv=None):
     cfg = load_config(args.config)
     {"alerts": cmd_alerts, "research": cmd_research, "replay": cmd_replay, "telegram-chat-id": cmd_telegram_chat_id,
      "telegram-test": cmd_telegram_test, "scan": cmd_scan, "watch": cmd_watch, "status": cmd_status, "backtest": cmd_backtest,
-     "backtest-all": cmd_backtest_all, "session-test": cmd_session_test, "lab": cmd_lab, "early-lab": cmd_early_lab, "speed-test": cmd_speed_test, "candle-test": cmd_candle_test, "sneaky-pivot": cmd_sneaky_pivot, "strategy-search": cmd_strategy_search,
+     "backtest-all": cmd_backtest_all, "session-test": cmd_session_test, "lab": cmd_lab, "early-lab": cmd_early_lab, "speed-test": cmd_speed_test, "candle-test": cmd_candle_test, "sneaky-pivot": cmd_sneaky_pivot, "strategy-search": cmd_strategy_search, "dip-buyer": cmd_dip_buyer,
      "mt5-report": cmd_mt5_report, "mt5-check": cmd_mt5_check}[args.cmd](cfg, args)
 
 

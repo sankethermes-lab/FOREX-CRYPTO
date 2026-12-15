@@ -166,3 +166,14 @@ notify:
   console: true
   telegram:
     enabled: true           # needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (in .env or env vars)
+
+# ---- Dip-buyer: the strategy that passed every test (python -m tracker dip-buyer) ----------
+# BUY the S&P 500 / Nasdaq 100 after a sharp dip in an uptrend (RSI(2) < 5, close above the
+# 200-day average), stop 3 x ATR, SELL when the close is back above the 5-day average (max 10 days).
+# Alerts come from GitHub every weekday after the US close (.github/workflows/dip-buyer.yml).
+dip_buyer:
+  balance: 1100            # your account balance in USD (used for the lot size in each alert)
+  risk_pct: 1.0            # % of the balance risked per trade (loss if the stop is hit)
+  markets:
+    US500: {ticker: "^GSPC", cost_as: SPX, value_per_point: 1.0}    # 1.0 lot = $1 per point? CHECK in MT5
+    NAS100: {ticker: "^NDX", cost_as: NDX, value_per_point: 1.0}    # (Market Watch > right-click > Specification)
