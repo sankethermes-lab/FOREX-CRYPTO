@@ -100,13 +100,14 @@ def messages(res: dict, s: dict) -> list[str]:
     for _, t in res["closed_today"].iterrows():
         if t.why == "stop":
             msgs.append(f"🛑 {name} dip-buy hit its stop today ({px(t.exit)}) — result {t.r:+.2f}R. "
-                        f"If you had it open, your broker has closed it.")
+                        f"If your stop has not closed it, close it now.")
     if res["open"] is not None and res["exit_next_open"]:
         p = res["open"]
         why = (f"the close {px(res['close'])} is back above the 5-day average {px(res['sma5'])}"
                if res["close"] > res["sma5"] else "it has been held for the maximum 10 days")
         msgs.append(f"⚪ CLOSE {name} BUY (opened {res['open_since']:%d %b} at ~{px(p.entry)}) — {why}.\n"
-                    f"Close it at the next open. Open result ≈ {res['open_r']:+.2f}R.")
+                    f"Close it when you see this, at the latest at the next US open (7-8 pm India time). "
+                    f"Open result ≈ {res['open_r']:+.2f}R.")
     if res["signal"]:
         sig = res["signal"]
         stop = sig["stop"]
@@ -119,8 +120,9 @@ def messages(res: dict, s: dict) -> list[str]:
         msgs.append(
             f"🟢 BUY {name} — dip-buy setup ({day} close {px(res['close'])})\n"
             f"Uptrend: close above the 200-day average ({px(res['sma200'])}) ✅ · RSI(2) = {res['rsi2']:.1f} (< {s['rsi_below']:g})\n"
-            f"Enter: BUY at the next open (or now if the market is open)\n"
-            f"Stop: {px(stop)} ({dist:,.1f} points below the close, 3×ATR)\n"
+            f"Enter: BUY when you see this, at the latest at the next US open (7-8 pm India time)\n"
+            f"Stop: {dist:,.0f} points below YOUR entry price (3×ATR; e.g. entry {px(res['close'])} → "
+            f"stop {px(stop)}). Measure from your own fill — your broker's price can differ from the index.\n"
             f"Target: none fixed — I'll send a CLOSE alert when the index closes above its 5-day average "
             f"(usually 2-6 days), at most 10 days\n"
             f"{size} (1.0 lot = {mk['value_per_point']:g} per point — check MT5 Specification)\n"
