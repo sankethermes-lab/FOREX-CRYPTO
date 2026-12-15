@@ -299,6 +299,24 @@ def s_tom(df, enter=-1, hold=3):
     return run(df, sig, ex)
 
 
+def s_midmonth(df, start=8, days=7):
+    """CONTROL for turn of the month: same long holding length, but in the middle of the month.
+    If this makes as much as `tom`, the 'effect' is just the market's general upward drift."""
+    o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))  # noqa: RUF059
+    a = atr(h, l, c)
+    ym = df.index.year * 12 + df.index.month
+    grp = pd.Series(np.asarray(ym)).groupby(np.asarray(ym))
+    pos_in_month = (grp.cumcount() + 1).to_numpy()
+
+    def sig(i):
+        if i + 1 >= len(df) or np.isnan(a[i]):
+            return None
+        if pos_in_month[i + 1] == start and ym[i + 1] == ym[i]:
+            return {"side": 1, "stop": None, "risk": 2 * a[i], "max_bars": days}
+        return None
+    return run(df, sig)
+
+
 def s_pullback(df, target_r=2.0):
     o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))  # noqa: RUF059
     a, s200, e50, e20 = atr(h, l, c), sma(c, 200), ema(c, 50), ema(c, 20)
@@ -360,6 +378,8 @@ FAMILIES = {
     "ibs": (s_ibs, "1d", [{"thr": 0.1, "trend": True}, {"thr": 0.2, "trend": True}, {"thr": 0.1, "trend": False},
                           {"thr": 0.2, "trend": False}]),
     "tom": (s_tom, "1d", [{"enter": -1, "hold": 3}, {"enter": -4, "hold": 3}, {"enter": -1, "hold": 5}]),
+    "midmonth_control": (s_midmonth, "1d", [{"start": 8, "days": 7}, {"start": 10, "days": 4},
+                                            {"start": 9, "days": 6}]),
     "pullback": (s_pullback, "1d", [{"target_r": 2.0}, {"target_r": 3.0}]),
     "pullback_4h": (s_pullback, "4h", [{"target_r": 2.0}, {"target_r": 3.0}]),
     "outside3": (s_outside3, "1d", [{"target_r": 2.0}, {"target_r": 3.0}]),
@@ -446,7 +466,7 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
         for k, params in enumerate(grid):
             parts = []
             for name, d in data.items():
-                if fam == "tom" and MARKETS[name][2] not in ("index", "metal", "crypto", "india"):
+                if fam in ("tom", "midmonth_control") and MARKETS[name][2] not in ("index", "metal", "crypto", "india"):
                     continue
                 if d[tf] is None:
                     continue
