@@ -1,0 +1,473 @@
+"""Search for a strategy that holds up out of sample — for Telegram alerts traded by hand.
+
+Families (all classic, few parameters, signals on CLOSED daily or 4-hour bars, entry at the
+next bar's open so a person has time to act on an alert):
+
+  donchian      Turtle-style trend following: close beyond the N-day high/low, 2 ATR stop,
+                exit on the opposite N/2-day extreme.
+  rsi2          Connors short-term mean reversion: RSI(2) very low while above the 200-day
+                average; exit when the close is back above the 5-day average (long only).
+  ibs           Internal bar strength: close near the day's low -> buy, exit on strength.
+  tom           Turn of the month: long over the last/first trading days of the month.
+  pullback      Trend pullback: 200-day trend, dip to the 20 EMA, resume -> 2R/3R target.
+  outside3      Three Outside Up/Down with trend + level (the best candle pattern we found).
+  fade          Fade a very large daily candle the next day.
+
+Honesty rules:
+  * parameters are chosen ONLY on 2012-2019 ("in sample"); 2020 onwards is judged untouched
+  * every trade pays the spread and overnight financing (swap) for each night held
+  * R = result / risk (stop distance; 2 x ATR where a rule has no stop)
+  * luck is judged on MONTHLY portfolio results (trades on the same days are not independent)
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+OOS_START = pd.Timestamp("2020-01-01", tz="UTC")
+
+# name: (source, ticker, group, spread (price units, or fraction of price for crypto), financing per year)
+MARKETS = {
+    "US500": ("hd", "SPXUSD", "index", 0.5, 0.07), "NAS100": ("hd", "NSXUSD", "index", 1.5, 0.07),
+    "GER40": ("hd", "GRXEUR", "index", 1.5, 0.06), "UK100": ("hd", "UKXGBP", "index", 1.5, 0.06),
+    "JPN225": ("hd", "JPXJPY", "index", 10.0, 0.05),
+    "EURUSD": ("hd", "EURUSD", "forex", 0.00012, 0.02), "GBPUSD": ("hd", "GBPUSD", "forex", 0.00016, 0.02),
+    "USDJPY": ("hd", "USDJPY", "forex", 0.015, 0.02), "AUDUSD": ("hd", "AUDUSD", "forex", 0.00015, 0.02),
+    "USDCAD": ("hd", "USDCAD", "forex", 0.00018, 0.02), "USDCHF": ("hd", "USDCHF", "forex", 0.00018, 0.02),
+    "NZDUSD": ("hd", "NZDUSD", "forex", 0.0002, 0.02), "EURJPY": ("hd", "EURJPY", "forex", 0.02, 0.02),
+    "GBPJPY": ("hd", "GBPJPY", "forex", 0.03, 0.02), "EURGBP": ("hd", "EURGBP", "forex", 0.00015, 0.02),
+    "XAUUSD": ("hd", "XAUUSD", "metal", 0.35, 0.04), "XAGUSD": ("hd", "XAGUSD", "metal", 0.03, 0.04),
+    "WTI": ("hd", "WTIUSD", "energy", 0.04, 0.06),
+    "BTCUSD": ("bn", "BTCUSDT", "crypto", 0.0006, 0.15), "ETHUSD": ("bn", "ETHUSDT", "crypto", 0.0008, 0.15),
+    "BNBUSD": ("bn", "BNBUSDT", "crypto", 0.001, 0.15), "XRPUSD": ("bn", "XRPUSDT", "crypto", 0.001, 0.15),
+    "ADAUSD": ("bn", "ADAUSDT", "crypto", 0.001, 0.15), "LTCUSD": ("bn", "LTCUSDT", "crypto", 0.001, 0.15),
+}
+
+
+# ------------------------------------------------------------------------ data ---------------
+def _hd_hourly(pair: str, year: int, month: int | None, cache: Path) -> pd.DataFrame:
+    from .data.histdata import fetch_period
+
+    tag = f"{year}" if month is None else f"{year}{month:02d}"
+    f = cache / "hd1h" / pair / f"{tag}.pkl"
+    if f.exists():
+        return pd.read_pickle(f)
+    m1 = fetch_period(pair, year, month)
+    h1 = m1.resample("1h").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    h1.to_pickle(f)
+    return h1
+
+
+def load_hourly(name: str, start_year: int, cache: Path) -> pd.DataFrame:
+    pair = MARKETS[name][1]
+    now = pd.Timestamp.now(tz="UTC")
+    parts = []
+    for y in range(start_year, now.year + 1):
+        periods = [None] if y < now.year else list(range(1, now.month + 1))
+        for m in periods:
+            try:
+                parts.append(_hd_hourly(pair, y, m, cache))
+            except Exception as err:  # noqa: BLE001 — e.g. a month not published yet
+                print(f"  {name} {y}{'' if m is None else f'-{m:02d}'}: {err}", flush=True)
+            time.sleep(0.5)
+    if not parts:
+        return pd.DataFrame(columns=["open", "high", "low", "close"])
+    df = pd.concat(parts).sort_index()
+    return df[~df.index.duplicated()]
+
+
+def daily_from_hourly(h1: pd.DataFrame) -> pd.DataFrame:
+    """Daily bars on the 17:00 New York rollover (as MT5 brokers do); weekend stubs dropped."""
+    ny = h1.index.tz_convert("America/New_York")
+    day = (ny + pd.Timedelta(hours=7)).normalize().tz_localize(None)
+    g = h1.groupby(day)
+    d = pd.DataFrame({"open": g.open.first(), "high": g.high.max(), "low": g.low.min(), "close": g.close.last(),
+                      "n": g.close.size()})
+    d = d[(d.n >= 6) & (d.index.dayofweek < 5)].drop(columns="n")
+    d.index = pd.DatetimeIndex(d.index).tz_localize("UTC") + pd.Timedelta(hours=21)   # stamp ~ the close
+    return d
+
+
+def four_hour(h1: pd.DataFrame) -> pd.DataFrame:
+    return h1.resample("4h").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+
+
+def load_crypto(ticker: str, tf: str) -> pd.DataFrame:
+    from .data.crypto import BinanceFeed
+
+    df = BinanceFeed(timeout=30).fetch(ticker, tf, 20000 if tf == "4h" else 4000)
+    if tf == "1d":
+        df.index = df.index + pd.Timedelta(hours=23, minutes=59)                       # stamp at the close
+    return df[["open", "high", "low", "close"]]
+
+
+# ------------------------------------------------------------------------ indicators ---------
+def sma(x, n):
+    return pd.Series(x).rolling(n).mean().to_numpy()
+
+
+def ema(x, n):
+    return pd.Series(x).ewm(span=n, adjust=False).mean().to_numpy()
+
+
+def atr(h, l, c, n=20):
+    pc = np.r_[c[0], c[:-1]]
+    tr = np.maximum(h - l, np.maximum(np.abs(h - pc), np.abs(l - pc)))
+    return pd.Series(tr).rolling(n).mean().to_numpy()
+
+
+def rsi(c, n=2):
+    d = np.diff(c, prepend=c[0])
+    up = pd.Series(np.clip(d, 0, None)).ewm(alpha=1 / n, adjust=False).mean()
+    dn = pd.Series(np.clip(-d, 0, None)).ewm(alpha=1 / n, adjust=False).mean()
+    return (100 - 100 / (1 + up / dn.replace(0, np.nan))).fillna(50).to_numpy()
+
+
+# ------------------------------------------------------------------------ simulation ---------
+@dataclass
+class Pos:
+    side: int
+    i_entry: int
+    entry: float
+    stop: float | None
+    target: float | None
+    risk: float
+    max_bars: int
+    meta: dict = field(default_factory=dict)
+
+
+class Book:
+    """Walks bars; positions enter at the NEXT open after a signal, exit on stop/target intrabar
+    (stop first when both are touched), or at the next open after an exit signal / time limit."""
+
+    def __init__(self, df: pd.DataFrame):
+        self.df = df
+        self.o, self.h, self.l, self.c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))
+        self.t = df.index
+        self.trades: list[dict] = []
+
+    def close_pos(self, p: Pos, i: int, price: float, why: str):
+        self.trades.append({"entry_time": self.t[p.i_entry], "exit_time": self.t[i], "side": p.side,
+                            "entry": p.entry, "exit": price, "risk": p.risk, "why": why, "bars": i - p.i_entry})
+
+    def intrabar(self, p: Pos, i: int) -> bool:
+        """Stop/target on bar i; True if the position was closed."""
+        o, h, l = self.o[i], self.h[i], self.l[i]
+        if p.stop is not None and ((l <= p.stop) if p.side > 0 else (h >= p.stop)):
+            fill = min(o, p.stop) if p.side > 0 else max(o, p.stop)
+            self.close_pos(p, i, fill, "stop")
+            return True
+        if p.target is not None and ((h >= p.target) if p.side > 0 else (l <= p.target)):
+            fill = max(o, p.target) if p.side > 0 else min(o, p.target)
+            self.close_pos(p, i, fill, "target")
+            return True
+        return False
+
+
+def run(df: pd.DataFrame, signal_fn, exit_fn=None) -> list[dict]:
+    """Generic loop. signal_fn(i) -> None or dict(side, stop, target, risk, max_bars) using data <= i.
+    exit_fn(pos, i) -> True to exit at the next open (uses data <= i)."""
+    b = Book(df)
+    n = len(df)
+    pos: Pos | None = None
+    pending = None
+    for i in range(n):
+        if pos is None and pending is not None:                 # fill the entry at this bar's open
+            sig, pending = pending, None
+            entry = b.o[i]
+            stop = sig.get("stop")
+            risk = abs(entry - stop) if stop is not None else sig["risk"]
+            if stop is not None and (stop - entry) * sig["side"] >= 0:
+                stop = None if sig.get("drop_bad_stop") else stop
+            if risk > 0 and (stop is None or (entry - stop) * sig["side"] > 0):
+                tgt = sig.get("target_r")
+                target = entry + sig["side"] * tgt * risk if tgt else sig.get("target")
+                pos = Pos(sig["side"], i, entry, stop, target, risk, sig.get("max_bars", 10 ** 9))
+        if pos is not None:
+            if b.intrabar(pos, i):
+                pos = None
+            elif i + 1 < n and (i - pos.i_entry + 1 >= pos.max_bars or (exit_fn and exit_fn(pos, i))):
+                b.close_pos(pos, i + 1, b.o[i + 1], "exit")
+                pos = None
+                continue                                         # no re-entry on the exit bar
+        if pos is None and pending is None and i + 1 < n:
+            sig = signal_fn(i)
+            if sig:
+                pending = sig
+    return b.trades
+
+
+# ------------------------------------------------------------------------ strategies ---------
+def s_donchian(df, n=20, sides="both"):
+    o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))  # noqa: RUF059
+    a = atr(h, l, c)
+    hi = pd.Series(h).rolling(n).max().shift(1).to_numpy()
+    lo = pd.Series(l).rolling(n).min().shift(1).to_numpy()
+    m = max(2, n // 2)
+    xhi = pd.Series(h).rolling(m).max().shift(1).to_numpy()
+    xlo = pd.Series(l).rolling(m).min().shift(1).to_numpy()
+
+    def sig(i):
+        if np.isnan(hi[i]) or np.isnan(a[i]):
+            return None
+        if c[i] > hi[i]:
+            return {"side": 1, "stop": c[i] - 2 * a[i]}
+        if sides == "both" and c[i] < lo[i]:
+            return {"side": -1, "stop": c[i] + 2 * a[i]}
+        return None
+
+    def ex(p, i):
+        return c[i] < xlo[i] if p.side > 0 else c[i] > xhi[i]
+    return run(df, sig, ex)
+
+
+def s_rsi2(df, thr=10, stop_atr=None):
+    o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))  # noqa: RUF059
+    a, s200, s5, r = atr(h, l, c), sma(c, 200), sma(c, 5), rsi(c, 2)
+
+    def sig(i):
+        if np.isnan(s200[i]) or np.isnan(a[i]):
+            return None
+        if c[i] > s200[i] and r[i] < thr:
+            return {"side": 1, "stop": (c[i] - stop_atr * a[i]) if stop_atr else None, "risk": 2 * a[i],
+                    "max_bars": 10}
+        return None
+    return run(df, sig, lambda p, i: c[i] > s5[i])
+
+
+def s_ibs(df, thr=0.2, trend=True):
+    o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))  # noqa: RUF059
+    a, s200 = atr(h, l, c), sma(c, 200)
+    rng = np.where(h - l > 0, h - l, np.nan)
+    ibs = (c - l) / rng
+
+    def sig(i):
+        if np.isnan(a[i]) or np.isnan(ibs[i]) or (trend and (np.isnan(s200[i]) or c[i] < s200[i])):
+            return None
+        if ibs[i] < thr:
+            return {"side": 1, "stop": None, "risk": 2 * a[i], "max_bars": 5}
+        return None
+    return run(df, sig, lambda p, i: i > p.i_entry and c[i] > h[i - 1])
+
+
+def s_tom(df, enter=-1, hold=3):
+    """Long from the open of trading day `enter` of the month's end (-1 = last day) to the open after
+    the `hold`-th trading day of the new month. Uses only the calendar."""
+    o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))  # noqa: RUF059
+    a = atr(h, l, c)
+    ym = df.index.year * 12 + df.index.month
+    grp = pd.Series(np.asarray(ym)).groupby(np.asarray(ym))
+    pos_in_month = (grp.cumcount() + 1).to_numpy()
+    from_end = (grp.transform("size") - grp.cumcount()).to_numpy()          # 1 = last trading day
+
+    def sig(i):
+        # signal on bar i so that the entry (bar i+1) is the `enter`-th day from the month end
+        if i + 1 >= len(df) or np.isnan(a[i]):
+            return None
+        if from_end[i + 1] == -enter:
+            return {"side": 1, "stop": None, "risk": 2 * a[i], "max_bars": 10}
+        return None
+
+    def ex(p, i):
+        return ym[i] != ym[p.i_entry] and pos_in_month[i] >= hold
+    return run(df, sig, ex)
+
+
+def s_pullback(df, target_r=2.0):
+    o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))  # noqa: RUF059
+    a, s200, e50, e20 = atr(h, l, c), sma(c, 200), ema(c, 50), ema(c, 20)
+
+    def sig(i):
+        if i < 205 or np.isnan(a[i]):
+            return None
+        up = c[i] > s200[i] and e50[i] > s200[i]
+        dn = c[i] < s200[i] and e50[i] < s200[i]
+        if up and l[i - 3:i + 1].min() <= e20[i] and c[i] > h[i - 1]:
+            return {"side": 1, "stop": l[i - 4:i + 1].min() - 0.25 * a[i], "target_r": target_r, "max_bars": 20}
+        if dn and h[i - 3:i + 1].max() >= e20[i] and c[i] < l[i - 1]:
+            return {"side": -1, "stop": h[i - 4:i + 1].max() + 0.25 * a[i], "target_r": target_r, "max_bars": 20}
+        return None
+    return run(df, sig)
+
+
+def s_outside3(df, target_r=2.0):
+    o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))
+    a, e21, e50 = atr(h, l, c), ema(c, 21), ema(c, 50)
+    lo20 = pd.Series(l).rolling(20).min().to_numpy()
+    hi20 = pd.Series(h).rolling(20).max().to_numpy()
+
+    def sig(i):
+        if i < 60 or np.isnan(a[i]):
+            return None
+        b1, b2 = i - 2, i - 1
+        bull = (c[b1] < o[b1] and c[b2] > o[b2] and c[b2] >= o[b1] and o[b2] <= c[b1] and c[i] > o[i] and c[i] > c[b2])
+        bear = (c[b1] > o[b1] and c[b2] < o[b2] and c[b2] <= o[b1] and o[b2] >= c[b1] and c[i] < o[i] and c[i] < c[b2])
+        lo, hi = l[b1:i + 1].min(), h[b1:i + 1].max()
+        if bull and e21[i] > e50[i] and (lo <= lo20[i] or lo <= e21[i] + 0.25 * a[i]):
+            return {"side": 1, "stop": lo - 0.1 * a[i], "target_r": target_r, "max_bars": 20}
+        if bear and e21[i] < e50[i] and (hi >= hi20[i] or hi >= e21[i] - 0.25 * a[i]):
+            return {"side": -1, "stop": hi + 0.1 * a[i], "target_r": target_r, "max_bars": 20}
+        return None
+    return run(df, sig)
+
+
+def s_fade(df, k=2.0, hold=1):
+    o, h, l, c = (df[x].to_numpy(dtype=float) for x in ("open", "high", "low", "close"))
+    a = atr(h, l, c)
+
+    def sig(i):
+        if i < 25 or np.isnan(a[i - 1]):
+            return None
+        body = c[i] - o[i]
+        if abs(body) > k * a[i - 1]:
+            s = -1 if body > 0 else 1
+            stop = (h[i] + 0.25 * a[i]) if s < 0 else (l[i] - 0.25 * a[i])
+            return {"side": s, "stop": stop, "max_bars": hold}
+        return None
+    return run(df, sig)
+
+
+FAMILIES = {
+    "donchian": (s_donchian, "1d", [{"n": 20, "sides": "both"}, {"n": 55, "sides": "both"},
+                                    {"n": 20, "sides": "long"}, {"n": 55, "sides": "long"}]),
+    "rsi2": (s_rsi2, "1d", [{"thr": 5}, {"thr": 10}, {"thr": 5, "stop_atr": 3}, {"thr": 10, "stop_atr": 3}]),
+    "ibs": (s_ibs, "1d", [{"thr": 0.1, "trend": True}, {"thr": 0.2, "trend": True}, {"thr": 0.1, "trend": False},
+                          {"thr": 0.2, "trend": False}]),
+    "tom": (s_tom, "1d", [{"enter": -1, "hold": 3}, {"enter": -4, "hold": 3}, {"enter": -1, "hold": 5}]),
+    "pullback": (s_pullback, "1d", [{"target_r": 2.0}, {"target_r": 3.0}]),
+    "pullback_4h": (s_pullback, "4h", [{"target_r": 2.0}, {"target_r": 3.0}]),
+    "outside3": (s_outside3, "1d", [{"target_r": 2.0}, {"target_r": 3.0}]),
+    "fade": (s_fade, "1d", [{"k": 1.5, "hold": 1}, {"k": 2.0, "hold": 1}, {"k": 2.0, "hold": 3}]),
+}
+
+
+# ------------------------------------------------------------------------ evaluation ---------
+def with_costs(tr: list[dict], name: str) -> pd.DataFrame:
+    t = pd.DataFrame(tr)
+    if t.empty:
+        return t
+    _, _, group, spread, fin = MARKETS[name]
+    sp = spread * t.entry if group == "crypto" else spread
+    nights = ((t.exit_time - t.entry_time).dt.total_seconds() / 86400).round().clip(lower=0)
+    cost = sp + fin / 365 * nights * t.entry
+    t["gross_r"] = (t.exit - t.entry) * t.side / t.risk
+    t["r"] = t.gross_r - cost / t.risk
+    t["nights"] = nights
+    t["symbol"], t["group"] = name, group
+    return t
+
+
+def monthly_t(t: pd.DataFrame) -> tuple[float, float]:
+    """Portfolio view: sum of R per calendar month (empty months = 0); t-stat and yearly Sharpe."""
+    if t.empty:
+        return np.nan, np.nan
+    m = t.groupby(t.exit_time.dt.to_period("M")).r.sum()
+    full = pd.period_range(m.index.min(), m.index.max(), freq="M")
+    m = m.reindex(full, fill_value=0.0)
+    if len(m) < 6 or m.std() == 0:
+        return np.nan, np.nan
+    return round(m.mean() / m.std() * np.sqrt(len(m)), 2), round(m.mean() / m.std() * np.sqrt(12), 2)
+
+
+def stats(t: pd.DataFrame) -> dict:
+    if t.empty:
+        return {"n": 0}
+    years = max(1.0, (t.exit_time.max() - t.entry_time.min()).days / 365.25)
+    mt, sharpe = monthly_t(t)
+    by_sym = t.groupby("symbol").r.sum()
+    by_year = t.groupby(t.exit_time.dt.year).r.sum()
+    eq = t.sort_values("exit_time").r.cumsum()
+    return {"n": len(t), "per_yr": round(len(t) / years, 1), "win_%": round(100 * (t.r > 0).mean(), 1),
+            "avg_R": round(t.r.mean(), 3), "gross_R": round(t.gross_r.mean(), 3), "t_month": mt, "sharpe": sharpe,
+            "R_per_yr": round(t.r.sum() / years, 1), "max_dd_R": round((eq.cummax() - eq).max(), 1),
+            "mkts_pos_%": round(100 * (by_sym > 0).mean()), "yrs_pos": f"{(by_year > 0).sum()}/{len(by_year)}",
+            "avg_nights": round(t.nights.mean(), 1)}
+
+
+def collect(names: list[str], start_year: int, cache: Path) -> dict:
+    data = {}
+    for name in names:
+        src, ticker, *_ = MARKETS[name]
+        t0 = time.time()
+        try:
+            if src == "hd":
+                h1 = load_hourly(name, start_year, cache)
+                if len(h1) < 1000:
+                    continue
+                data[name] = {"1d": daily_from_hourly(h1), "4h": four_hour(h1)}
+            else:
+                data[name] = {"1d": load_crypto(ticker, "1d"), "4h": load_crypto(ticker, "4h")}
+        except Exception as err:  # noqa: BLE001
+            print(f"{name}: no data ({err})", flush=True)
+            continue
+        d = data[name]["1d"]
+        print(f"{name}: {len(d)} days {d.index.min():%Y-%m-%d} .. {d.index.max():%Y-%m-%d} ({time.time() - t0:.0f}s)",
+              flush=True)
+    return data
+
+
+def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "state/research",
+         dump: bool = False) -> pd.DataFrame:
+    names = names or list(MARKETS)
+    data = collect(names, start_year, Path(cache))
+    rows, best_rows, keep = [], [], []
+    for fam, (fn, tf, grid) in FAMILIES.items():
+        per_param = {}
+        for k, params in enumerate(grid):
+            parts = []
+            for name, d in data.items():
+                if fam == "tom" and MARKETS[name][2] not in ("index", "metal", "crypto"):
+                    continue
+                parts.append(with_costs(fn(d[tf], **params), name))
+            t = pd.concat([p for p in parts if not p.empty], ignore_index=True) if parts else pd.DataFrame()
+            if t.empty:
+                continue
+            t["family"], t["params"] = fam, str(params)
+            per_param[k] = t
+            for grp, g in [("ALL", t)] + list(t.groupby("group")):
+                ins, oos = g[g.entry_time < OOS_START], g[g.entry_time >= OOS_START]
+                rows.append({"family": fam, "params": str(params), "group": grp,
+                             **{f"IS_{a}": b for a, b in stats(ins).items() if a in ("n", "avg_R", "t_month")},
+                             **{f"OOS_{a}": b for a, b in stats(oos).items()}})
+        # choose the parameters per group on IN-SAMPLE data only, then report out of sample
+        groups = sorted({g for t in per_param.values() for g in t.group.unique()})
+        for grp in groups + ["ALL"]:
+            best_k, best_v = None, -np.inf
+            for k, t in per_param.items():
+                g = t if grp == "ALL" else t[t.group == grp]
+                ins = g[g.entry_time < OOS_START]
+                if len(ins) >= 30 and ins.r.mean() > best_v:
+                    best_k, best_v = k, ins.r.mean()
+            if best_k is None:
+                continue
+            t = per_param[best_k]
+            g = t if grp == "ALL" else t[t.group == grp]
+            ins, oos = g[g.entry_time < OOS_START], g[g.entry_time >= OOS_START]
+            so = stats(oos)
+            best_rows.append({"family": fam, "group": grp, "chosen": str(grid[best_k]), "IS_n": len(ins),
+                              "IS_avg_R": round(ins.r.mean(), 3), **{f"OOS_{a}": b for a, b in so.items()}})
+            if grp != "ALL":
+                keep.append(oos)
+    res = pd.DataFrame(rows)
+    best = pd.DataFrame(best_rows)
+    pd.set_option("display.width", 300)
+    pd.set_option("display.max_rows", 500)
+    pd.set_option("display.max_columns", 40)
+    print("\nEVERY FAMILY x PARAMETERS x GROUP (IS = 2012-2019, OOS = 2020 onwards; R after spread + swap)\n")
+    print(res.to_string(index=False))
+    print("\nPARAMETERS CHOSEN ON 2012-2019 ONLY -> HOW THEY DID FROM 2020 (the honest test)\n")
+    print(best.sort_values("OOS_avg_R", ascending=False).to_string(index=False))
+    robust = best[(best.group != "ALL") & (best.OOS_avg_R > 0) & (best.IS_avg_R > 0) & (best.OOS_t_month >= 2)]
+    print("\nROBUST: positive before AND after 2020, monthly t >= 2 out of sample:")
+    print(robust.to_string(index=False) if not robust.empty else "  none")
+    if dump and keep:
+        allo = pd.concat([k for k in keep if not k.empty], ignore_index=True)
+        print("\n----- BEGIN CSV -----")
+        print(allo.to_csv(index=False, float_format="%.6g"))
+        print("----- END CSV -----")
+    return best

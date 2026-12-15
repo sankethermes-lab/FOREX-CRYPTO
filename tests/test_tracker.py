@@ -1387,3 +1387,59 @@ def test_dukascopy_minute_file_decoding(tmp_path, monkeypatch):
     assert df.open.iloc[0] == pytest.approx(5800.0) and df.high.iloc[0] == pytest.approx(5801.0)
     again = S._duka_day("USA500IDXUSD", pd.Timestamp("2026-03-04", tz="UTC"), tmp_path, (1000, 20000))
     assert again.equals(df)                                              # served from the cache
+
+
+def _daily_walk(n=900, seed=7, drift=0.0003):
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range("2015-01-01", periods=n, tz="UTC") + pd.Timedelta(hours=21)
+    c = 100 * np.exp(np.cumsum(rng.normal(drift, 0.01, n)))
+    o = np.r_[c[0], c[:-1]] * (1 + rng.normal(0, 0.002, n))
+    h = np.maximum(o, c) * (1 + np.abs(rng.normal(0, 0.004, n)))
+    l = np.minimum(o, c) * (1 - np.abs(rng.normal(0, 0.004, n)))
+    return pd.DataFrame({"open": o, "high": h, "low": l, "close": c}, index=idx)
+
+
+def test_strategy_search_has_no_lookahead():
+    """Every family: trades entered before bar k are identical whether or not later bars exist."""
+    from tracker import strategy_search as S
+    df = _daily_walk()
+    for fam, (fn, _tf, grid) in S.FAMILIES.items():
+        full = fn(df, **grid[0])
+        cut = df.index[600]
+        part = fn(df[df.index <= cut], **grid[0])
+        done_full = [t for t in full if t["exit_time"] < cut]
+        done_part = [t for t in part if t["exit_time"] < cut]
+        assert done_full == done_part, fam
+        for t in full:                                        # entries always at a bar's open, after the signal
+            assert t["entry"] == pytest.approx(df.loc[t["entry_time"], "open"]), fam
+            assert t["exit_time"] >= t["entry_time"]
+
+
+def test_strategy_search_stop_target_and_costs():
+    from tracker import strategy_search as S
+    idx = pd.bdate_range("2020-01-01", periods=6, tz="UTC")
+    df = pd.DataFrame({"open": [10, 10, 10, 10.5, 11, 11], "high": [10.2, 10.2, 10.6, 12.5, 11.2, 11.1],
+                       "low": [9.8, 9.8, 9.9, 10.4, 10.8, 10.9], "close": [10, 10, 10.5, 11, 11, 11]}, index=idx)
+    sig = lambda i: {"side": 1, "stop": 9.0, "target_r": 2.0} if i == 1 else None       # noqa: E731
+    tr = S.run(df, sig)
+    assert len(tr) == 1 and tr[0]["entry_time"] == idx[2] and tr[0]["entry"] == 10
+    assert tr[0]["why"] == "target" and tr[0]["exit"] == 12.0 and tr[0]["exit_time"] == idx[3]
+    t = S.with_costs(tr, "US500")                              # spread 0.5 + 7%/yr financing, Fri -> Mon = 3 nights
+    assert t.gross_r[0] == pytest.approx(2.0) and t.nights[0] == 3
+    assert t.r[0] == pytest.approx(2.0 - (0.5 + 0.07 / 365 * 3 * 10) / 1.0)
+    gap = df.copy()
+    gap.loc[idx[3], ["open", "low"]] = [8.5, 8.4]               # gaps below the stop: filled at the open
+    tr = S.run(gap, sig)
+    assert tr[0]["why"] == "stop" and tr[0]["exit"] == 8.5
+
+
+def test_turn_of_month_uses_the_calendar():
+    from tracker import strategy_search as S
+    df = _daily_walk(120)
+    tr = S.s_tom(df, enter=-1, hold=3)
+    for t in tr:
+        e = t["entry_time"]
+        month = df[(df.index.year == e.year) & (df.index.month == e.month)]
+        assert e == month.index[-1]                            # bought on the month's last trading day
+        nxt = df[df.index > e]
+        assert t["exit_time"] == nxt.index[3]                  # out at the open after the 3rd new-month day

@@ -26,12 +26,9 @@ local cache. Times are UTC; sessions follow New York / London clocks (summer tim
 from __future__ import annotations
 
 import concurrent.futures as cf
-import io
 import lzma
-import re
 import struct
 import time
-import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -63,8 +60,6 @@ INSTRUMENTS = {
 HISTDATA = {"US500": "SPXUSD", "NAS100": "NSXUSD", "GER40": "GRXEUR", "EURUSD": "EURUSD", "GBPUSD": "GBPUSD",
             "USDJPY": "USDJPY", "AUDUSD": "AUDUSD", "USDCAD": "USDCAD", "GBPJPY": "GBPJPY", "EURJPY": "EURJPY",
             "XAUUSD": "XAUUSD"}
-HD_PAGE = "https://www.histdata.com/download-free-forex-historical-data/?/ascii/1-minute-bar-quotes/{pair}/{period}"
-HD_GET = "https://www.histdata.com/get.php"
 
 # session opens: (timezone, open "HH:MM", close "HH:MM")
 SESSIONS = {"ny": ("America/New_York", "09:30", "16:00"),
@@ -128,29 +123,14 @@ def load_1m(symbol: str, start: str, end: str, cache: str | Path = "state/duka-v
 
 
 def _histdata_period(pair: str, year: int, month: int | None, cache: Path) -> pd.DataFrame:
-    """One HistData file: a whole past year, or one month of the current year."""
+    """One HistData file (cached): a whole past year, or one month of the current year."""
+    from .data.histdata import fetch_period
+
     tag = f"{year}" if month is None else f"{year}{month:02d}"
     f = cache / "histdata" / pair / f"{tag}.pkl"
     if f.exists():
         return pd.read_pickle(f)
-    s = requests.Session()
-    s.headers["User-Agent"] = "Mozilla/5.0"
-    period = f"{year}" if month is None else f"{year}/{month}"
-    page = s.get(HD_PAGE.format(pair=pair.lower(), period=period), timeout=60)
-    m = re.search(r'id="tk"\s+value="([^"]+)"', page.text) or re.search(r'name="tk"[^>]*value="([^"]+)"', page.text)
-    if page.status_code != 200 or not m:
-        raise RuntimeError(f"HistData page {pair} {period}: HTTP {page.status_code}, no download token")
-    r = s.post(HD_GET, timeout=300, headers={"Referer": page.url},
-               data={"tk": m.group(1), "date": str(year), "datemonth": tag, "platform": "ASCII",
-                     "timeframe": "M1", "fxpair": pair.upper()})
-    if r.status_code != 200 or r.content[:2] != b"PK":
-        raise RuntimeError(f"HistData download {pair} {tag}: HTTP {r.status_code}, {len(r.content)} bytes")
-    z = zipfile.ZipFile(io.BytesIO(r.content))
-    name = next(n for n in z.namelist() if n.lower().endswith(".csv"))
-    df = pd.read_csv(z.open(name), sep=";", header=None, names=["t", "open", "high", "low", "close", "v"])
-    t = pd.to_datetime(df.t, format="%Y%m%d %H%M%S") + pd.Timedelta(hours=5)      # EST (fixed) -> UTC
-    df = df[["open", "high", "low", "close"]].astype(float).set_index(t.dt.tz_localize("UTC"))
-    df.index.name = None
+    df = fetch_period(pair, year, month)
     f.parent.mkdir(parents=True, exist_ok=True)
     df.to_pickle(f)
     return df

@@ -8,8 +8,8 @@ on:
       suite:
         description: "Which test to run"
         type: choice
-        default: sneaky
-        options: [sneaky, candles, early-lab, speed, all, lab, session, early]
+        default: search
+        options: [search, sneaky, candles, early-lab, speed, all, lab, session, early]
       replay_args:
         description: "Extra options for the replay step, e.g. CHFJPY --show --date 2026-10-05 --days 2"
         type: string
@@ -72,3 +72,22 @@ jobs:
         with:
           path: state/duka-v2
           key: duka-v2-${{ github.run_id }}
+      - name: Restore research data cache
+        if: inputs.suite == 'search'
+        uses: actions/cache/restore@v4
+        with:
+          path: state/research
+          key: research-v1-${{ github.run_id }}
+          restore-keys: research-v1-
+      - name: Strategy search (choose on 2012-2019, judge on 2020+)
+        if: inputs.suite == 'search'
+        timeout-minutes: 150
+        env:
+          SEARCH_ARGS: ${{ inputs.replay_args }}
+        run: python -m tracker strategy-search $SEARCH_ARGS
+      - name: Save research data cache (even if the run failed)
+        if: always() && inputs.suite == 'search'
+        uses: actions/cache/save@v4
+        with:
+          path: state/research
+          key: research-v1-${{ github.run_id }}
