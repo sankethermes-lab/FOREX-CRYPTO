@@ -1,21 +1,25 @@
 """Fresh-data check of the LIVE dip-buyer rule — nothing is chosen or tuned here.
 
 The rule is frozen exactly as the Telegram alerts use it (tracker/dip_buyer.py): buy at the next
-open when the close is above the 200-day average and RSI(2) < 5; stop 3 x ATR(20) below the
-signal close; sell at the next open once the close is above the 5-day average, or after 10 days.
+open when the close is above the 200-day average and RSI(2) < 5; stop 3 x ATR(20) below the fill;
+sell at the next open once the close is above the 5-day average, or after 10 days.
 (It is L. Connors' published RSI(2) rule, from his 2008 book, plus a protective stop.)
 
-Why this exists: the strategy search looked at 2012-2026 data to pick the rule, so those years
-cannot also prove it. This tests it only on data that played no part in choosing it:
-  * us_pre2012       S&P 500 and Nasdaq 100 before 2012 (the search started in 2012)
-  * searched_pre2012 DAX, FTSE 100, Nikkei before 2012 (these markets were in the search from 2012)
-  * world            19 other stock indices, whole history (never used to choose anything)
-and compares it with a CONTROL: the same trade on an ordinary day (RSI(2) between 40 and 60,
-same trend filter, stop and exit). If the dip rule is no better than the control, the "edge" is
-just the market's upward drift.
+Why this exists: the rule was picked after looking at 2012-2026 (strategy search) and at the
+S&P 500 / Nasdaq 100 back to 1985, so none of that can also prove it. Sets:
+  * seen_us          S&P 500 and Nasdaq 100 before 2012 — SEEN before the rule was deployed,
+                     shown for reference only, NOT part of the fresh pools
+  * searched_pre2012 DAX, FTSE 100, Nikkei before 2012 (the search used them only from 2012)
+  * world            18 other stock indices, whole history. Caveat: CAC 40, Euro Stoxx 50, ASX 200
+                     and Hang Seng 2012+ were run once as a confirmation (after the choice, not to
+                     make it), and the Sensex moves with the Nifty, also run as a confirmation.
+The dip is compared with a CONTROL: the same trade on an ordinary day (RSI(2) 40-60, same trend
+filter, stop and exit). Control trades are held fewer nights, so the comparison is made per night
+held: excess_% = the dip's average return minus what the control earns per night times the dip's
+average nights. If it is not above zero, the "edge" is just the market's upward drift.
 
 Costs: CFD-like, 0.04% of price per round trip (0.015%/0.01% for the S&P/Nasdaq) plus 6%/yr
-financing per night held. Results in R (1R = the 3 x ATR stop distance) and in % of position value.
+financing per night held. Results in R (1R = the 3 x ATR stop) and in % of position value.
 """
 from __future__ import annotations
 
@@ -26,8 +30,8 @@ import pandas as pd
 
 from .strategy_search import (
     MARKETS,
-    after_last_hole,
     load_yahoo_daily,
+    longest_stretch,
     s_rsi2,
     stats,
     with_costs,
@@ -40,8 +44,8 @@ SPREAD, FINANCING = 0.0004, 0.06
 
 # ticker: (label, set, fresh until (entry date), cost key or None = generic CFD cost)
 PANEL = {
-    "^GSPC": ("S&P 500", "us_pre2012", "2012-01-01", "SPX"),
-    "^NDX": ("Nasdaq 100", "us_pre2012", "2012-01-01", "NDX"),
+    "^GSPC": ("S&P 500", "seen_us", "2012-01-01", "SPX"),
+    "^NDX": ("Nasdaq 100", "seen_us", "2012-01-01", "NDX"),
     "^GDAXI": ("DAX 40", "searched_pre2012", "2012-01-01", None),
     "^FTSE": ("FTSE 100", "searched_pre2012", "2012-01-01", None),
     "^N225": ("Nikkei 225", "searched_pre2012", "2012-01-01", None),
@@ -83,7 +87,7 @@ def market_trades(ticker: str, df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataF
         t = with_costs(s_rsi2(df, **params), key)
         if not t.empty:
             if until:
-                t = t[t.entry_time < pd.Timestamp(until, tz="UTC")]
+                t = t[t.exit_time < pd.Timestamp(until, tz="UTC")]
             t = t.assign(symbol=label, set=group)
         out.append(t)
     return out[0], out[1]
@@ -111,9 +115,14 @@ def _summary(t: pd.DataFrame, c: pd.DataFrame, start, end) -> dict:
         return {"n": 0}
     s = stats(t, start, end)
     row = {k: s[k] for k in ("n", "per_yr", "win_%", "avg_R", "avg_%", "t_month", "yrs_pos", "max_dd_R")}
+    row["nights"] = round(t.nights.mean(), 1)
     row["control_n"] = len(c)
-    row["control_avg_R"] = round(c.r.mean(), 3) if len(c) else np.nan
-    row["dip_minus_control_R"] = round(row["avg_R"] - row["control_avg_R"], 3) if len(c) else np.nan
+    if len(c) and c.nights.sum() > 0:
+        per_night = c.pct.sum() / c.nights.sum()                 # the control's return per night held
+        row["control_nights"] = round(c.nights.mean(), 1)
+        row["excess_%"] = round(t.pct.mean() - per_night * t.nights.mean(), 3)
+    else:
+        row["control_nights"], row["excess_%"] = np.nan, np.nan
     return row
 
 
@@ -123,9 +132,12 @@ def main(tickers: list[str] | None = None, loader=load_yahoo_daily) -> dict:
     pd.set_option("display.max_columns", 30)
     dips, ctrls, rows, windows = [], [], [], {}
     for tk in tickers:
+        if tk not in PANEL:
+            print(f"{tk}: not in the panel ({', '.join(PANEL)}), skipped", flush=True)
+            continue
         label, group, until, _ = PANEL[tk]
         try:
-            df = after_last_hole(loader(tk), label, max_gap_days=14)
+            df = longest_stretch(loader(tk), label, max_gap_days=14)
         except Exception as err:  # noqa: BLE001 — one index failing must not stop the others
             print(f"{label}: no data ({err})", flush=True)
             continue
@@ -157,20 +169,25 @@ def main(tickers: list[str] | None = None, loader=load_yahoo_daily) -> dict:
         print("No data.")
         return {}
     per = pd.DataFrame(rows)
-    print("\nFROZEN LIVE RULE ON FRESH DATA, MARKET BY MARKET (control = same trade on an ordinary day)\n")
+    print("\nFROZEN LIVE RULE, MARKET BY MARKET (control = same trade on an ordinary day; seen_us is NOT fresh)\n")
     print(per.to_string(index=False))
+    if not dips:
+        print("\nNo trades.")
+        return {"per_market": per, "pooled": pd.DataFrame(), "trades": pd.DataFrame(), "control": pd.DataFrame()}
 
-    T = pd.concat(dips, ignore_index=True) if dips else pd.DataFrame()
-    C = pd.concat(ctrls, ignore_index=True) if ctrls else pd.DataFrame()
+    T = pd.concat(dips, ignore_index=True)
+    C = pd.concat(ctrls, ignore_index=True) if ctrls else pd.DataFrame(columns=T.columns)
+    fresh = ("searched_pre2012", "world")
     pooled = []
-    for name, sel, real_only in [("ALL FRESH DATA", None, False), ("us_pre2012", "us_pre2012", False),
-                                 ("searched_pre2012", "searched_pre2012", False),
-                                 ("world (never used)", "world", False),
-                                 ("ALL FRESH, REAL OPENS ONLY", None, True),
-                                 ("us_pre2012, real opens", "us_pre2012", True),
-                                 ("world, real opens", "world", True)]:
-        t = T if sel is None else T[T.set == sel]
-        c = C if sel is None or C.empty else C[C.set == sel]
+    for name, sel, real_only in [("ALL FRESH DATA", fresh, False),
+                                 ("searched_pre2012", ("searched_pre2012",), False),
+                                 ("world", ("world",), False),
+                                 ("ALL FRESH, REAL OPENS ONLY", fresh, True),
+                                 ("world, real opens", ("world",), True),
+                                 ("(not fresh) seen_us", ("seen_us",), False),
+                                 ("(not fresh) seen_us, real opens", ("seen_us",), True)]:
+        t = T[T.set.isin(sel)]
+        c = C[C.set.isin(sel)] if len(C) else C
         if real_only:
             t = t[t.real_open] if not t.empty else t
             c = c[c.real_open] if not c.empty else c
@@ -184,28 +201,21 @@ def main(tickers: list[str] | None = None, loader=load_yahoo_daily) -> dict:
             ce = c[(c.entry_time >= lo) if lo is not None else (c.entry_time < hi)] if not c.empty else c
             if len(te) >= 10:
                 pooled.append({"pool": era, "markets": te.symbol.nunique(),
-                               **_summary(te, ce, lo if lo is not None else a, hi if hi is not None else b)})
+                               **_summary(te, ce, max(lo, a) if lo is not None else a,
+                                          hi if hi is not None else b)})
     pool = pd.DataFrame(pooled)
     print("\nPOOLED (monthly portfolio t-stat: all markets' R summed per month)\n")
     print(pool.to_string(index=False))
 
-    pos = per[(per.n > 0)]
+    pos = per[(per.n > 0) & per.set.isin(fresh)]
     k, n = int((pos.avg_R > 0).sum()), len(pos)
-    beat = int((pos.dip_minus_control_R > 0).sum())
-    # one-sided sign test: chance of >= k positive markets out of n if each were a coin flip
-    p_sign = float(sum(_binom(n, j) for j in range(k, n + 1)) / 2 ** n) if n else np.nan
-    p_beat = float(sum(_binom(n, j) for j in range(beat, n + 1)) / 2 ** n) if n else np.nan
-    z = NormalDist()
-    allrow = pool.iloc[0] if not pool.empty else None
-    print(f"\nMarkets positive: {k}/{n} (sign test p = {p_sign:.3f}); dip beat the control in {beat}/{n} "
-          f"(p = {p_beat:.3f})")
-    if allrow is not None and pd.notna(allrow.get("t_month")):
-        print(f"All fresh data: avg {allrow['avg_R']:+.3f}R per trade, monthly t = {allrow['t_month']:.2f} "
-              f"(one-sided p = {1 - z.cdf(allrow['t_month']):.4f})")
+    beat = int((pos["excess_%"] > 0).sum())
+    print(f"\nFresh markets positive after costs: {k}/{n}; dip beat the drift (excess_% > 0) in {beat}/{n}. "
+          f"(Stock markets move together, so these counts are not independent coin flips.)")
+    allrow = pool[pool["pool"] == "ALL FRESH DATA"]
+    if len(allrow) and pd.notna(allrow.iloc[0].get("t_month")):
+        r = allrow.iloc[0]
+        print(f"All fresh data: avg {r['avg_R']:+.3f}R ({r['avg_%']:+.3f}%) per trade, excess over drift "
+              f"{r['excess_%']:+.3f}% per trade, monthly t = {r['t_month']:.2f} "
+              f"(one-sided p = {1 - NormalDist().cdf(r['t_month']):.4f})")
     return {"per_market": per, "pooled": pool, "trades": T, "control": C}
-
-
-def _binom(n: int, k: int) -> int:
-    from math import comb
-
-    return comb(n, k)

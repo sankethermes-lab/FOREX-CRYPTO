@@ -1473,13 +1473,13 @@ def test_dip_buyer_buy_alert_with_lot_size():
     from tracker import dip_buyer as D
     df = _with_dip(_index_series())
     now = df.index[-1].normalize() + pd.Timedelta(hours=22)                 # after the US close that day
-    msgs, res = D.scan({"dip_buyer": {"markets": {"US500": {"ticker": "x"}}, "balance": 1100, "risk_pct": 1}},
-                       now=now, loader=lambda t: df)
+    msgs, res, _ = D.scan({"dip_buyer": {"markets": {"US500": {"ticker": "x"}}, "balance": 1100, "risk_pct": 1}},
+                          now=now, loader=lambda t: df)
     assert res[0]["rsi2"] < 5 and res[0]["close"] > res[0]["sma200"]
     buy = [m for m in msgs if m.startswith("🟢 BUY US500")]
     assert len(buy) == 1 and "Stop:" in buy[0] and "lot" in buy[0]
-    stop = res[0]["signal"]["stop"]
-    assert stop == pytest.approx(res[0]["close"] - 3 * res[0]["atr"])
+    assert res[0]["signal"]["stop_dist"] == pytest.approx(3 * res[0]["atr"])
+    stop = res[0]["close"] - res[0]["signal"]["stop_dist"]
     lots, risk = D.lot_size(1100, 1, res[0]["close"] - stop, 1.0)
     assert f"{lots:.2f} lot" in buy[0] and risk <= 11.0 + 1e-9
 
@@ -1495,12 +1495,12 @@ def test_dip_buyer_close_alert_and_holiday_guard():
     df = pd.concat([base, pd.DataFrame({"open": [c0], "high": [c0 * 1.06], "low": [c0 * 0.999],
                                         "close": [c0 * 1.055]}, index=[nxt])])
     cfg = {"dip_buyer": {"markets": {"US500": {"ticker": "x"}}}}
-    msgs, res = D.scan(cfg, now=nxt.normalize() + pd.Timedelta(hours=22), loader=lambda t: df)
+    msgs, res, _ = D.scan(cfg, now=nxt.normalize() + pd.Timedelta(hours=22), loader=lambda t: df)
     assert res[0]["open"] is not None and res[0]["exit_next_open"]
     assert any(m.startswith("⚪ CLOSE US500 BUY") for m in msgs)
     # a run the next day (holiday, no new bar) must not repeat the alert
     later = nxt.normalize() + pd.Timedelta(days=1, hours=22)
-    msgs2, _ = D.scan(cfg, now=later, loader=lambda t: df)
+    msgs2, _, _ = D.scan(cfg, now=later, loader=lambda t: df)
     assert not any("CLOSE" in m or "BUY" in m for m in msgs2)
 
 
@@ -1577,15 +1577,18 @@ def test_stats_use_the_evaluation_window():
                       "exit_time": pd.to_datetime(["2021-03-05", "2021-06-05"], utc=True),
                       "r": [1.0, 1.0], "gross_r": [1.0, 1.0], "nights": [4, 4], "symbol": "X"})
     s = S.stats(t, pd.Timestamp("2020-01-01", tz="UTC"), pd.Timestamp("2024-01-01", tz="UTC"))
-    assert s["per_yr"] == 0.5 and s["yrs_pos"] == "1/5"                       # 2020-2024: one positive year
+    assert s["per_yr"] == 0.5 and s["yrs_pos"] == "1/4"                       # 2020-2023 (end exclusive)
 
 
-def test_after_last_hole_keeps_only_data_after_a_missing_month():
+def test_longest_stretch_never_spans_a_missing_month():
     from tracker import strategy_search as S
     df = _daily_walk(n=300)
     holed = pd.concat([df.iloc[:100], df.iloc[130:]])
-    out = S.after_last_hole(holed)
-    assert out.index[0] == df.index[130] and len(S.after_last_hole(df)) == len(df)
+    out = S.longest_stretch(holed)
+    assert out.index[0] == df.index[130] and len(S.longest_stretch(df)) == len(df)
+    tail_hole = pd.concat([df.iloc[:250], df.iloc[280:]])          # e.g. last month failed to download
+    out = S.longest_stretch(tail_hole)
+    assert out.index[0] == df.index[0] and out.index[-1] == df.index[249]
 
 
 def test_rsi2_confirm_uses_the_live_rule_and_runs(capsys):
@@ -1599,11 +1602,13 @@ def test_rsi2_confirm_uses_the_live_rule_and_runs(capsys):
         return df
     out = R.main(["^GSPC", "^FCHI", "^KS11"], loader=loader)
     txt = capsys.readouterr().out
-    assert "POOLED" in txt and "Markets positive" in txt
+    assert "POOLED" in txt and "Fresh markets positive" in txt and "excess over drift" in txt
     per = out["per_market"]
     assert set(per.market) == {"S&P 500", "France CAC 40", "Korea KOSPI"}
     spx = out["trades"][out["trades"].symbol == "S&P 500"]
-    assert (spx.entry_time < pd.Timestamp("2012-01-01", tz="UTC")).all()      # only the years the search never saw
+    assert (spx.exit_time < pd.Timestamp("2012-01-01", tz="UTC")).all()       # the pre-2012 years only
+    assert set(spx.set) == {"seen_us"}                                        # ...and flagged as not fresh
+    assert R.main(["NOPE"], loader=loader) == {}                              # unknown ticker: no crash
 
 
 def test_strategy_search_shortlist_is_decided_before_2020(monkeypatch, capsys):
@@ -1615,3 +1620,93 @@ def test_strategy_search_shortlist_is_decided_before_2020(monkeypatch, capsys):
     S.main(["SPX", "NIFTY50"], families=["rsi2", "donchian"])
     txt = capsys.readouterr().out
     assert "SHORTLIST DECIDED BEFORE 2020" in txt and "ROBUST" not in txt
+
+
+# ---------------------------------------------------------------- live alerts: second review
+def _next_bday(ts):
+    ts = ts + pd.Timedelta(days=1)
+    while ts.dayofweek >= 5:
+        ts += pd.Timedelta(days=1)
+    return ts
+
+
+def _bar(df, ts, o, h, lo, c):
+    return pd.concat([df, pd.DataFrame({"open": [o], "high": [h], "low": [lo], "close": [c]}, index=[ts])])
+
+
+def _ny(ts):
+    return ts.tz_convert("America/New_York").date().isoformat()
+
+
+def test_dip_buyer_gap_down_entry_is_kept_with_the_stop_from_the_fill():
+    from tracker.strategy_search import s_rsi2
+    base = _with_dip(_index_series())
+    st = {}
+    s_rsi2(base, thr=5, stop_atr=3, state=st)
+    assert st["signal"]
+    a = st["atr"][-1]
+    c0 = base.close.iloc[-1]
+    o = c0 - 2.9 * a                                     # the open gaps almost to the old fixed stop
+    df = _bar(base, _next_bday(base.index[-1]), o, o + 0.5 * a, o - 0.2 * a, o + 0.3 * a)
+    st = {}
+    s_rsi2(df, thr=5, stop_atr=3, state=st)
+    p = st["open"]
+    assert p is not None and p.entry == pytest.approx(o)
+    assert p.stop == pytest.approx(o - 3 * a) and p.risk == pytest.approx(3 * a)
+
+
+def test_dip_buyer_sends_a_missed_close_after_a_failed_run():
+    from tracker import dip_buyer as D
+    base = _with_dip(_index_series())
+    c0 = base.close.iloc[-1]
+    d1 = _next_bday(base.index[-1])                      # bought at this open; closes high -> CLOSE due
+    df = _bar(base, d1, c0, c0 * 1.06, c0 * 0.999, c0 * 1.055)
+    d2 = _next_bday(d1)                                  # the rules exit at this open
+    c1 = c0 * 1.055
+    df = _bar(df, d2, c1, c1 * 1.01, c1 * 0.99, c1 * 1.002)
+    cfg = {"dip_buyer": {"markets": {"US500": {"ticker": "x"}}}}
+    # the run on d1 failed: the last delivered day is the dip day (when the BUY went out)
+    msgs, _res, new = D.scan(cfg, now=d2.normalize() + pd.Timedelta(hours=22), loader=lambda t: df,
+                            state={"US500": _ny(base.index[-1])})
+    assert any("MISSED ALERT" in m and m.startswith("⚪ CLOSE US500") for m in msgs), msgs
+    assert new == {"US500": _ny(d2)}
+    # if the d1 run did deliver its CLOSE, nothing is repeated
+    msgs, _, _ = D.scan(cfg, now=d2.normalize() + pd.Timedelta(hours=22), loader=lambda t: df,
+                        state={"US500": _ny(d1)})
+    assert not any("CLOSE" in m for m in msgs)
+
+
+def test_dip_buyer_missed_buy_late_run_and_rerun():
+    from tracker import dip_buyer as D
+    base = _with_dip(_index_series())
+    c0 = base.close.iloc[-1]
+    d1 = _next_bday(base.index[-1])
+    df = _bar(base, d1, c0, c0 * 1.002, c0 * 0.995, c0 * 0.998)        # bought at d1's open, still below SMA5
+    cfg = {"dip_buyer": {"markets": {"US500": {"ticker": "x"}}}}
+    prev = _ny(base.index[-2])                                         # the dip day's run never delivered
+    late = d1.normalize() + pd.Timedelta(days=1, hours=6)              # after New York midnight
+    msgs, _, new = D.scan(cfg, now=late, loader=lambda t: df, state={"US500": prev})
+    assert any("MISSED BUY" in m for m in msgs), msgs
+    assert new == {"US500": _ny(d1)}
+    msgs, _, new = D.scan(cfg, now=late, loader=lambda t: df, state={"US500": _ny(d1)})
+    assert msgs == [] and new == {}                                    # a re-run sends nothing twice
+
+
+def test_dip_buyer_main_fails_loudly_and_keeps_state_when_telegram_fails(tmp_path, monkeypatch):
+    from tracker import dip_buyer as D
+    from tracker import notify as N
+    df = _with_dip(_index_series())
+    now = df.index[-1].normalize() + pd.Timedelta(hours=22)
+    path = tmp_path / "state.json"
+    cfg = {"dip_buyer": {"markets": {"US500": {"ticker": "x"}}, "state_file": str(path)}}
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
+    monkeypatch.setattr(N, "send_telegram", lambda *a, **k: False)
+    with pytest.raises(SystemExit):
+        D.main(cfg, send=True, loader=lambda t: df, now=now)
+    assert not path.exists()                                           # not delivered -> resend next run
+    monkeypatch.setattr(N, "send_telegram", lambda *a, **k: True)
+    msgs = D.main(cfg, send=True, loader=lambda t: df, now=now)
+    assert any(m.startswith("🟢 BUY") for m in msgs)
+    assert D.load_state(path) == {"US500": _ny(df.index[-1])}
+    assert D.main(cfg, send=True, loader=lambda t: df, now=now) == []  # same day again: nothing re-sent

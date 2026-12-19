@@ -22,16 +22,24 @@ def load_dotenv(path: str = ".env") -> None:
             os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
-def send_telegram(token: str, chat_id: str, text: str) -> bool:
-    try:
-        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                          json={"chat_id": chat_id, "text": text}, timeout=10)
-    except requests.RequestException as e:
-        log.warning("Telegram send failed: %s", e)
-        return False
-    if not r.ok:
-        log.warning("Telegram rejected the message (%s): %s", r.status_code, r.text[:200])
-    return r.ok
+def send_telegram(token: str, chat_id: str, text: str, retries: int = 1) -> bool:
+    import time
+
+    for attempt in range(retries + 1):
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                              json={"chat_id": chat_id, "text": text}, timeout=10)
+        except requests.RequestException as e:
+            log.warning("Telegram send failed: %s", e)
+        else:
+            if r.ok:
+                return True
+            log.warning("Telegram rejected the message (%s): %s", r.status_code, r.text[:200])
+            if r.status_code != 429 and r.status_code < 500:
+                return False                     # a wrong token / chat id will not fix itself
+        if attempt < retries:
+            time.sleep(3)
+    return False
 
 
 class TelegramCommands:
@@ -86,11 +94,13 @@ class Notifier:
         if tg.get("enabled") and not (self.tg_token and self.tg_chat):
             log.warning("Telegram is enabled but TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set")
 
-    def send(self, text: str) -> None:
+    def send(self, text: str) -> bool | None:
+        """True/False = Telegram delivered or not; None = Telegram not configured."""
         if self.console:
             print(text + "\n", flush=True)
         if self.tg_token and self.tg_chat:
-            send_telegram(self.tg_token, self.tg_chat, text)
+            return send_telegram(self.tg_token, self.tg_chat, text)
+        return None
 
 
 def fmt_price(x: float, pip: float | None = None) -> str:

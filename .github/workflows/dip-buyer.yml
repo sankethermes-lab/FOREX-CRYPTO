@@ -1,6 +1,9 @@
 # Dip-buyer alerts: runs every weekday after the US close and sends Telegram alerts
 # (BUY / CLOSE / stop hit). No PC needed. Uses the TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
 # repository secrets (Settings -> Secrets and variables -> Actions).
+# The last trading day whose alerts were delivered is kept in the Actions cache, so a missed,
+# failed or late run is caught up by the next one. If Telegram fails, the run fails (GitHub
+# e-mails you) and the alerts are sent again next time.
 name: Dip-buyer alerts
 
 on:
@@ -27,6 +30,12 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install pandas numpy requests pyyaml
+      - name: Restore the last delivered day
+        uses: actions/cache/restore@v4
+        with:
+          path: state/dip_buyer.json
+          key: dip-state-${{ github.run_id }}
+          restore-keys: dip-state-
       - name: Today's dip-buyer alerts
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -34,3 +43,9 @@ jobs:
           ANY_DAY: ${{ github.event_name == 'workflow_dispatch' && inputs.any_day && '--any-day' || '' }}
           STATUS: ${{ github.event_name == 'workflow_dispatch' && '--status' || '' }}
         run: python -m tracker dip-buyer --send $ANY_DAY $STATUS
+      - name: Remember the last delivered day
+        if: success() && hashFiles('state/dip_buyer.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state/dip_buyer.json
+          key: dip-state-${{ github.run_id }}

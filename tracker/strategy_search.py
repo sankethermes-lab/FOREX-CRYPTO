@@ -80,6 +80,8 @@ def _hd_hourly(pair: str, year: int, month: int | None, cache: Path) -> pd.DataF
     now = pd.Timestamp.now(tz="UTC")
     fresh = month is not None and (year, month) >= ((now - pd.DateOffset(months=1)).year,
                                                     (now - pd.DateOffset(months=1)).month)
+    if month is None and year >= now.year - 1 and (h1.empty or h1.index.max() < pd.Timestamp(year, 12, 20, tz="UTC")):
+        fresh = True                                   # last year's file before it is complete
     if not fresh:                                         # a recent month may still be incomplete: don't cache it
         f.parent.mkdir(parents=True, exist_ok=True)
         h1.to_pickle(f)
@@ -89,24 +91,21 @@ def _hd_hourly(pair: str, year: int, month: int | None, cache: Path) -> pd.DataF
 def load_hourly(name: str, start_year: int, cache: Path) -> pd.DataFrame:
     pair = MARKETS[name][1]
     now = pd.Timestamp.now(tz="UTC")
-    last = now - pd.DateOffset(months=1)
     parts = []
     for y in range(start_year, now.year + 1):
         periods = [None] if y < now.year else list(range(1, now.month + 1))
         for m in periods:
-            for attempt in (1, 2):
+            for attempt in (1, 2):                   # one retry for a network blip
                 try:
                     parts.append(_hd_hourly(pair, y, m, cache))
                     break
-                except Exception as err:
-                    recent = m is not None and (y, m) >= (last.year, last.month)
+                except Exception as err:  # noqa: BLE001 — a period not published (yet) or a failed download
                     print(f"  {name} {y}{'' if m is None else f'-{m:02d}'}: {err}", flush=True)
-                    if recent:                       # a month not published yet: fine
-                        break
-                    if attempt == 2:                 # a hole in the past would be booked across: refuse
-                        raise RuntimeError(f"{name}: {y}{'' if m is None else f'-{m:02d}'} failed twice") from err
-                    time.sleep(5)
+                    if attempt == 1:
+                        time.sleep(5)
             time.sleep(0.5)
+    # A period that failed leaves a hole; collect() keeps only the longest stretch without holes,
+    # so no trade is ever booked across missing data.
     if not parts:
         return pd.DataFrame(columns=["open", "high", "low", "close"])
     df = pd.concat(parts).sort_index()
@@ -153,6 +152,10 @@ def load_yahoo_daily(ticker: str) -> pd.DataFrame:
     df = pd.DataFrame({k: q[k] for k in ("open", "high", "low", "close")},
                       index=pd.to_datetime(res["timestamp"], unit="s", utc=True)).dropna()
     df = df[(df.high >= df.low) & (df.close > 0) & (df.high > df.low)]       # drop no-trade/holiday stubs
+    bad = ~((df.open > 0) & (df.open >= df.low) & (df.open <= df.high))
+    if bad.any():                     # a broken open would book an absurd fill: use the previous close
+        prev = df.close.shift(1).fillna(df.close)
+        df.loc[bad, "open"] = prev[bad].clip(lower=df.low[bad], upper=df.high[bad])
     df.index = df.index.normalize() + pd.Timedelta(hours=10)                   # ~ the NSE close (15:30 IST)
     return df[~df.index.duplicated()]
 
@@ -263,6 +266,8 @@ def run(df: pd.DataFrame, signal_fn, exit_fn=None, state: dict | None = None) ->
             sig, pending = pending, None
             entry = b.o[i]
             stop = sig.get("stop")
+            if sig.get("stop_dist"):                     # stop measured from the actual fill
+                stop = entry - sig["side"] * sig["stop_dist"]
             risk = abs(entry - stop) if stop is not None else sig["risk"]
             if stop is not None and (stop - entry) * sig["side"] >= 0:
                 stop = None if sig.get("drop_bad_stop") else stop
@@ -325,9 +330,10 @@ def s_rsi2(df, thr=10, stop_atr=None, state=None, lo=None):
         if np.isnan(s200[i]) or np.isnan(a[i]):
             return None
         if c[i] > s200[i] and r[i] < thr and (lo is None or r[i] >= lo):
-            # same risk unit (3 ATR) with or without a stop, so the variants' R are comparable
-            return {"side": 1, "stop": (c[i] - stop_atr * a[i]) if stop_atr else None, "risk": 3 * a[i],
-                    "max_bars": 10, "atr": a[i]}
+            # The stop is stop_atr x ATR below the FILL (what the alert tells the trader to do), so
+            # 1R = 3 ATR in every variant and a gapping open never voids or distorts the trade.
+            return {"side": 1, "stop": None, "stop_dist": stop_atr * a[i] if stop_atr else None,
+                    "risk": 3 * a[i], "max_bars": 10, "atr": a[i]}
         return None
     if state is not None:
         state.update(rsi2=r, sma5=s5, sma200=s200, atr=a)
@@ -491,7 +497,7 @@ def monthly_t(t: pd.DataFrame, start=None, end=None) -> tuple[float, float]:
         return np.nan, np.nan
     m = t.groupby(t.exit_time.dt.tz_convert("UTC").dt.tz_localize(None).dt.to_period("M")).r.sum()
     a = _naive(start).to_period("M") if start is not None else m.index.min()
-    b = _naive(end).to_period("M") if end is not None else m.index.max()
+    b = (_naive(end) - pd.Timedelta(1, "ns")).to_period("M") if end is not None else m.index.max()
     full = pd.period_range(min(a, m.index.min()), max(b, m.index.max()), freq="M")
     m = m.reindex(full, fill_value=0.0)
     if len(m) < 6 or m.std() == 0:
@@ -506,7 +512,7 @@ def stats(t: pd.DataFrame, start=None, end=None) -> dict:
         return {"n": 0}
     if start is not None and end is not None:
         years = max(0.5, (pd.Timestamp(end) - pd.Timestamp(start)).days / 365.25)
-        yr_range = range(pd.Timestamp(start).year, pd.Timestamp(end).year + 1)
+        yr_range = range(pd.Timestamp(start).year, (pd.Timestamp(end) - pd.Timedelta(1, "ns")).year + 1)
     else:
         years = max(1.0, (t.exit_time.max() - t.entry_time.min()).days / 365.25)
         yr_range = None
@@ -529,17 +535,20 @@ def stats(t: pd.DataFrame, start=None, end=None) -> dict:
     return out
 
 
-def after_last_hole(d: pd.DataFrame, name: str = "", max_gap_days: int = 10) -> pd.DataFrame:
-    """Keep only the data after the last hole longer than ``max_gap_days`` (a missing download):
-    a trade must never be booked across missing weeks."""
+def longest_stretch(d: pd.DataFrame, name: str = "", max_gap_days: int = 10) -> pd.DataFrame:
+    """Keep the longest stretch of data without a hole longer than ``max_gap_days`` (a missing
+    download): a trade must never be booked across missing weeks."""
     if len(d) < 2:
         return d
     gaps = np.flatnonzero((d.index[1:] - d.index[:-1]) > pd.Timedelta(days=max_gap_days))
     if not len(gaps):
         return d
-    cut = gaps[-1] + 1
-    print(f"  {name}: {len(gaps)} data hole(s); using {d.index[cut]:%Y-%m-%d} onwards only", flush=True)
-    return d.iloc[cut:]
+    edges = np.r_[0, gaps + 1, len(d)]
+    k = int(np.argmax(np.diff(edges)))
+    a, b = edges[k], edges[k + 1]
+    print(f"  {name}: {len(gaps)} data hole(s); using {d.index[a]:%Y-%m-%d}..{d.index[b - 1]:%Y-%m-%d} only",
+          flush=True)
+    return d.iloc[a:b]
 
 
 def collect(names: list[str], start_year: int, cache: Path) -> dict:
@@ -563,10 +572,11 @@ def collect(names: list[str], start_year: int, cache: Path) -> dict:
         d = data[name]["1d"]
         if len(d) > 1 and (d.index[1:] - d.index[:-1]).median() > pd.Timedelta(days=5):
             raise RuntimeError(f"{name}: data is not daily")
-        d = after_last_hole(d, name)
+        d = longest_stretch(d, name)
         data[name]["1d"] = d
         if data[name]["4h"] is not None:
-            data[name]["4h"] = data[name]["4h"][data[name]["4h"].index >= d.index[0] - pd.Timedelta(days=1)]
+            h4 = data[name]["4h"]
+            data[name]["4h"] = h4[(h4.index >= d.index[0] - pd.Timedelta(days=1)) & (h4.index <= d.index[-1])]
         print(f"{name}: {len(d)} days {d.index.min():%Y-%m-%d} .. {d.index.max():%Y-%m-%d} ({time.time() - t0:.0f}s)",
               flush=True)
     return data
@@ -641,14 +651,14 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
             fit_k, fit_v = None, -np.inf
             for k, t in per_param.items():
                 g = t[t.group == grp]
-                fit = g[g.entry_time < VAL_START]
+                fit = g[g.exit_time < VAL_START]
                 if len(fit) >= 20 and fit.r.mean() > fit_v:
                     fit_k, fit_v = k, fit.r.mean()
             if fit_k is None:
                 continue
             g = per_param[fit_k][per_param[fit_k].group == grp]
-            fit = g[g.entry_time < VAL_START]
-            val = g[(g.entry_time >= VAL_START) & (g.entry_time < OOS_START)]
+            fit = g[g.exit_time < VAL_START]                        # closed before 2018
+            val = g[(g.entry_time >= VAL_START) & (g.exit_time < OOS_START)]  # opened AND closed in 2018-2019
             oos = g[g.entry_time >= OOS_START]
             short_rows.append({"family": fam, "group": grp, "chosen": str(grid[fit_k]),
                                "FIT_n": len(fit), "FIT_avg_R": round(fit.r.mean(), 3),
