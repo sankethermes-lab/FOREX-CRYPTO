@@ -681,6 +681,11 @@ def main(names: list[str] | None = None, start_year: int = 2012, cache: str = "s
               f"With {k_sel} rows tested, a monthly t above {t_sel:.2f} is needed for 5% family-wise confidence.\n")
         print(picked.drop(columns="shortlisted").sort_values("OOS_t_month", ascending=False).to_string(index=False)
               if not picked.empty else "  none")
+        rest = short[~short.shortlisted]
+        if not rest.empty:
+            print("\nNot shortlisted before 2020 (for transparency; fit or validation not positive):\n")
+            print(rest[["family", "group", "chosen", "FIT_n", "FIT_avg_R", "VAL_n", "VAL_avg_R", "OOS_n",
+                        "OOS_avg_R", "OOS_t_month"]].to_string(index=False))
         passed = picked[picked.OOS_t_month >= t_sel]
         print(f"\nPASSED (2020+ monthly t >= {t_sel:.2f}): "
               + (", ".join(f"{r.family}/{r.group}" for r in passed.itertuples()) or "none"))

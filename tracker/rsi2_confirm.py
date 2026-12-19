@@ -96,6 +96,16 @@ def fake_open_pct(df: pd.DataFrame) -> float:
     return round(100 * float(np.mean(np.isclose(df.open.to_numpy()[1:], df.close.to_numpy()[:-1], rtol=0, atol=1e-9))), 1)
 
 
+def real_open_from(df: pd.DataFrame, window: int = 250, max_fake: float = 0.2) -> pd.Timestamp:
+    """First date after which the index has REAL opening prices: in old Yahoo data the open is often
+    just the previous close, which turns 'buy at the next open' into 'buy at the signal close'."""
+    o, c = df.open.to_numpy(), df.close.to_numpy()
+    fake = pd.Series(np.r_[False, np.isclose(o[1:], c[:-1], rtol=0, atol=1e-9)], index=df.index)
+    share = fake.rolling(window, min_periods=50).mean()
+    bad = share[share > max_fake]
+    return df.index[0] if bad.empty else bad.index[-1]
+
+
 def _summary(t: pd.DataFrame, c: pd.DataFrame, start, end) -> dict:
     if t.empty:
         return {"n": 0}
@@ -125,9 +135,17 @@ def main(tickers: list[str] | None = None, loader=load_yahoo_daily) -> dict:
         t, c = market_trades(tk, df)
         start = df.index[200]                                     # first day the 200-day average exists
         end = min(df.index[-1], pd.Timestamp(until, tz="UTC")) if until else df.index[-1]
-        windows[label] = (start, end)
+        real = max(start, real_open_from(df))
+        windows[label] = (start, end, real)
+        if not t.empty:
+            t = t.assign(real_open=t.entry_time >= real)
+        if not c.empty:
+            c = c.assign(real_open=c.entry_time >= real)
+        tr = t[t.real_open] if not t.empty else t
         row = {"market": label, "set": group, "from": f"{start:%Y}", "to": f"{end:%Y}",
-               "fake_open_%": fake_open_pct(df), **_summary(t, c, start, end)}
+               "fake_open_%": fake_open_pct(df), **_summary(t, c, start, end),
+               "real_opens_from": f"{real:%Y}" if real < end else "-", "n_real": len(tr),
+               "avg_R_real": round(tr.r.mean(), 3) if len(tr) else np.nan}
         rows.append(row)
         if not t.empty:
             dips.append(t)
@@ -145,13 +163,20 @@ def main(tickers: list[str] | None = None, loader=load_yahoo_daily) -> dict:
     T = pd.concat(dips, ignore_index=True) if dips else pd.DataFrame()
     C = pd.concat(ctrls, ignore_index=True) if ctrls else pd.DataFrame()
     pooled = []
-    for name, sel in [("ALL FRESH DATA", None), ("us_pre2012", "us_pre2012"),
-                      ("searched_pre2012", "searched_pre2012"), ("world (never used)", "world")]:
+    for name, sel, real_only in [("ALL FRESH DATA", None, False), ("us_pre2012", "us_pre2012", False),
+                                 ("searched_pre2012", "searched_pre2012", False),
+                                 ("world (never used)", "world", False),
+                                 ("ALL FRESH, REAL OPENS ONLY", None, True),
+                                 ("us_pre2012, real opens", "us_pre2012", True),
+                                 ("world, real opens", "world", True)]:
         t = T if sel is None else T[T.set == sel]
         c = C if sel is None or C.empty else C[C.set == sel]
+        if real_only:
+            t = t[t.real_open] if not t.empty else t
+            c = c[c.real_open] if not c.empty else c
         if t.empty:
             continue
-        a = min(windows[m][0] for m in t.symbol.unique())
+        a = min(windows[m][2 if real_only else 0] for m in t.symbol.unique())
         b = max(windows[m][1] for m in t.symbol.unique())
         pooled.append({"pool": name, "markets": t.symbol.nunique(), **_summary(t, c, a, b)})
         for era, lo, hi in [("  before the 2008 book", None, PUBLISHED), ("  after it (2009+)", PUBLISHED, None)]:
