@@ -15,8 +15,9 @@ S&P 500 / Nasdaq 100 back to 1985, so none of that can also prove it. Sets:
                      make it), and the Sensex moves with the Nifty, also run as a confirmation.
 The dip is compared with a CONTROL: the same trade on an ordinary day (RSI(2) 40-60, same trend
 filter, stop and exit). Control trades are held fewer nights, so the comparison is made per night
-held: excess_% = the dip's average return minus what the control earns per night times the dip's
-average nights. If it is not above zero, the "edge" is just the market's upward drift.
+held and BEFORE costs (both pay the same costs): excess_% = the dip's average price move minus
+the control's price move per night times the dip's average nights. If it is not above zero, the
+"edge" is just the market's upward drift.
 
 Costs: CFD-like, 0.04% of price per round trip (0.015%/0.01% for the S&P/Nasdaq) plus 6%/yr
 financing per night held. Results in R (1R = the 3 x ATR stop) and in % of position value.
@@ -118,9 +119,9 @@ def _summary(t: pd.DataFrame, c: pd.DataFrame, start, end) -> dict:
     row["nights"] = round(t.nights.mean(), 1)
     row["control_n"] = len(c)
     if len(c) and c.nights.sum() > 0:
-        per_night = c.pct.sum() / c.nights.sum()                 # the control's return per night held
+        per_night = c.gross_pct.sum() / c.nights.sum()           # the control's price move per night held
         row["control_nights"] = round(c.nights.mean(), 1)
-        row["excess_%"] = round(t.pct.mean() - per_night * t.nights.mean(), 3)
+        row["excess_%"] = round(t.gross_pct.mean() - per_night * t.nights.mean(), 3)
     else:
         row["control_nights"], row["excess_%"] = np.nan, np.nan
     return row

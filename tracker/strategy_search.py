@@ -480,6 +480,7 @@ def with_costs(tr: list[dict], name: str) -> pd.DataFrame:
     t["gross_r"] = (t.exit - t.entry) * t.side / t.risk
     t["r"] = t.gross_r - cost / t.risk
     t["pct"] = ((t.exit - t.entry) * t.side - cost) / t.entry * 100        # % of position value, scale-free
+    t["gross_pct"] = (t.exit - t.entry) * t.side / t.entry * 100           # the same before costs
     t["nights"] = nights
     t["symbol"], t["group"] = name, group
     return t
