@@ -2,15 +2,17 @@
 
 The best candidate from the strategy search (see strategy_search.py and rsi2_confirm.py):
   * BUY when the index closes ABOVE its 200-day average (uptrend) and RSI(2) < 5 (a sharp dip)
-  * enter at the next open; protective stop 3 x ATR(20) below the signal close
+  * enter at the next open; protective stop 3 x ATR(20) below your fill
   * SELL at the next open once the index closes above its 5-day average, or after 10 days
 What the evidence says (spread + overnight financing included; R = the 3 x ATR stop distance):
-  * S&P 500 + Nasdaq 100, 2020-2026: +0.23R per trade, 78% winners. NOT an untouched test: these
-    years were seen when the rule was picked.
-  * Fresh data never used to pick it (rsi2_confirm.py, 23 stock indices back to 1985): about
-    +0.02R per trade (+0.03R where real opening prices exist); the dip beat an ordinary-day
-    control in 17 of 23 markets. A real but small edge, not statistically strong on its own.
-  * S&P 500 1985-2011: +0.17R (monthly t 3.8), but old data mostly lacks real opening prices.
+  * US500/NAS100 CFD data 2020-2026: +0.14R per trade, 78% winners (2012-2019: +0.08R). NOT an
+    untouched test: these years were seen when the rule was picked.
+  * Fresh data never used to pick it (rsi2_confirm.py, 21 stock indices back to 1985): +0.02R
+    per trade (+0.04R where real opening prices exist), monthly t = 1.0 — not significant alone.
+    The dip beat simply holding the market for as long in 16 of 21 markets.
+  * S&P 500 1985-2011: +0.18R (t 3.8), but that was seen before deploying, and the old data mostly
+    lacks real opening prices.
+  A real but small edge, strongest on the S&P 500; expect years that lose.
 
 Runs once a day after the US close (GitHub Actions, no PC needed). The same engine as the
 backtest replays the rules over the index history, so it always knows whether a trade is open,
